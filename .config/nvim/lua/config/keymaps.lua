@@ -46,6 +46,39 @@ local function format_xml()
     vim.api.nvim_buf_set_lines(0, 0, -1, false, output_lines)
 end
 
+local DIVIDER_WIDTH = 80
+local FALLBACK_COMMENT_PREFIX = "#"
+
+-- Builds a DIVIDER_WIDTH-column comment line from the buffer's
+-- 'commentstring': "-- ====", or "/* ==== */" for block-comment styles.
+local function build_divider_line()
+    local prefix, suffix = vim.bo.commentstring:match("^(.-)%%s(.*)$")
+    prefix = vim.trim(prefix or "")
+    suffix = vim.trim(suffix or "")
+    if prefix == "" then
+        prefix = FALLBACK_COMMENT_PREFIX
+        suffix = ""
+    end
+
+    local opening_text = prefix .. " "
+    local closing_text = ""
+    if suffix ~= "" then
+        closing_text = " " .. suffix
+    end
+
+    local fill_count = DIVIDER_WIDTH - #opening_text - #closing_text
+    return opening_text .. string.rep("=", fill_count) .. closing_text
+end
+
+-- Inserts a comment divider line below the cursor and moves onto it.
+local function insert_divider_line()
+    local divider = build_divider_line()
+
+    local row = vim.api.nvim_win_get_cursor(0)[1]
+    vim.api.nvim_buf_set_lines(0, row, row, false, { divider })
+    vim.api.nvim_win_set_cursor(0, { row + 1, 0 })
+end
+
 -- General mappings
 vim.keymap.set("n", "<leader>ll", ":LUBufs<cr>", { silent = true })
 vim.keymap.set("n", "<F6>", ":cn<cr>")
@@ -69,6 +102,9 @@ vim.keymap.set("n", "<F12>", "<Esc>:syntax sync fromstart<CR>")
 vim.keymap.set("n", "<space>", "za")
 vim.keymap.set("v", "<space>", "zf")
 vim.keymap.set("n", "<leader>cp", ':let @* = expand("%:p")<cr>', { desc = "Copy Full File Path" })
+vim.keymap.set("n", "<leader>-", insert_divider_line, {
+    desc = "Insert 80-column comment divider",
+})
 
 -- Remove nvim's default gr* LSP maps (grn, gra, gri, grr, grt, grx). They make
 -- our "gr" (references, set on LspAttach) wait for 'timeoutlen' before firing.

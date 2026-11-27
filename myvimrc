@@ -229,6 +229,26 @@ nnoremap <space> za
 vnoremap <space> zf
 nmap <leader>cp :let @* = expand("%:p")<cr>
 
+" Inserts an 80-column comment divider below the cursor, built from the
+" buffer's 'commentstring': '-- ====', or '/* ==== */' for block styles.
+" Falls back to '#' when 'commentstring' is empty.
+function! s:InsertDividerLine() abort
+  let l:prefix = trim(matchstr(&commentstring, '^.\{-}\ze%s'))
+  let l:suffix = trim(matchstr(&commentstring, '%s\zs.*$'))
+  if empty(l:prefix)
+    let l:prefix = '#'
+    let l:suffix = ''
+  endif
+
+  let l:opening_text = l:prefix . ' '
+  let l:closing_text = empty(l:suffix) ? '' : ' ' . l:suffix
+  let l:fill_count = 80 - len(l:opening_text) - len(l:closing_text)
+  let l:divider = l:opening_text . repeat('=', l:fill_count) . l:closing_text
+  call append(line('.'), l:divider)
+  normal! j0
+endfunction
+nnoremap <silent> <leader>- :call <SID>InsertDividerLine()<CR>
+
 " --- Mouse Helpers ---
 map <MiddleMouse> <Nop>
 imap <MiddleMouse> <Nop>
