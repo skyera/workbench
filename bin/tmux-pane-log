@@ -1,0 +1,235 @@
+#!/bin/sh
+# tmux-pane-log - save a tmux pane's screen or scrollback, or toggle a live
+# log of everything it prints. Bound in ~/.tmux.conf to prefix P, D and O.
+#
+# Usage: tmux-pane-log screen|history|toggle PANE_ID
+#
+#   screen   save the visible screen    -> tmux-screen-capture-<pane>-<time>.log
+#   history  save the whole scrollback  -> tmux-history-<pane>-<time>.log
+#   toggle   start or stop a live log   -> tmux-<pane>-<time>.log
+#
+# <pane> is <session>-<window>-<pane index>. Files go to $TMUX_LOG_DIR
+# (default ~/tmux-logs). Results and errors are shown as tmux messages;
+# on failure the script also prints the error to stderr and exits 1.
+
+LOG_DIR="${TMUX_LOG_DIR:-$HOME/tmux-logs}"
+MESSAGE_DURATION_MS=5000
+
+# GNU sed program for live logs: drop ANSI CSI sequences (colors, cursor
+# moves, bracketed-paste markers), OSC sequences (window titles, links),
+# charset/keypad switches, and carriage returns from progress bars.
+STRIP_TERMINAL_CODES='s,\x1b\[[0-9;?]*[ -/]*[@-~],,g
+s,\x1b\][^\x07\x1b]*(\x07|\x1b\\),,g
+s,\x1b[()][A-Za-z0-9],,g
+s,\x1b[=>],,g
+s,\r,,g'
+
+USAGE="usage: tmux-pane-log screen|history|toggle PANE_ID"
+
+#-------------------------------------------------------------------------------
+# Messages
+#-------------------------------------------------------------------------------
+
+# Prints `path` with $HOME shortened to ~ for compact messages.
+format_short_path() {
+    case "$1" in
+        "$HOME"/*)
+            printf '~%s\n' "${1#"$HOME"}"
+            ;;
+        *)
+            printf '%s\n' "$1"
+            ;;
+    esac
+}
+
+# Shows its arguments, joined by spaces, in the tmux status line.
+# display-message expands formats and strftime codes, so '#' and '%' are
+# doubled to print literally.
+show_message() {
+    escaped_text=$(printf '%s' "$*" | sed 's/#/##/g; s/%/%%/g')
+    # With no client to show it (e.g. run from a plain shell), tmux's own
+    # error would repeat what fail_with_message already printed to stderr.
+    tmux display-message -d "$MESSAGE_DURATION_MS" "$escaped_text" \
+        2>/dev/null
+}
+
+# Reports a failure for the key `key_label` (remaining arguments are the
+# reason, joined by spaces) in tmux and on stderr, then exits 1.
+fail_with_message() {
+    key_label="$1"
+    shift
+    reason="$*"
+
+    printf 'tmux-pane-log: %s\n' "$reason" >&2
+    show_message "prefix $key_label: $reason"
+    exit 1
+}
+
+#-------------------------------------------------------------------------------
+# Files
+#-------------------------------------------------------------------------------
+
+# Prints a new log path for `pane_id` with the given file name prefix.
+# Session names may contain spaces or slashes, so anything outside
+# [A-Za-z0-9._-] becomes '_'. Returns 1 if the pane does not exist.
+build_log_path() {
+    file_prefix="$1"
+    pane_id="$2"
+
+    pane_name=$(tmux display-message -p -t "$pane_id" \
+        '#{session_name}-#{window_index}-#{pane_index}' 2>&1) || {
+        printf '%s\n' "$pane_name"
+        return 1
+    }
+    safe_name=$(printf '%s' "$pane_name" | tr -c 'A-Za-z0-9._-' '_')
+
+    printf '%s/%s%s-%s.log\n' \
+        "$LOG_DIR" \
+        "$file_prefix" \
+        "$safe_name" \
+        "$(date +%Y%m%dT%H%M%S)"
+}
+
+# Creates LOG_DIR; on failure prints mkdir's error and returns 1.
+ensure_log_dir() {
+    mkdir -p "$LOG_DIR" 2>&1
+}
+
+# Prints the last ": "-separated part of a shell error, e.g.
+# "sh: 1: cannot create /x: Permission denied" -> "Permission denied".
+format_error_reason() {
+    printf '%s\n' "${1##*: }"
+}
+
+# Prints `text` wrapped in single quotes, safe to embed in a sh command.
+quote_for_shell() {
+    printf "'%s'\n" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+#-------------------------------------------------------------------------------
+# Actions
+#-------------------------------------------------------------------------------
+
+# Saves the pane's visible screen (scope "screen") or whole scrollback
+# (scope "history") to a new file and reports its path and line count.
+save_pane_capture() {
+    scope="$1"
+    pane_id="$2"
+
+    if [ "$scope" = "history" ]; then
+        key_label="D"
+        file_prefix="tmux-history-"
+        set -- -S -
+    else
+        key_label="P"
+        file_prefix="tmux-screen-capture-"
+        set --
+    fi
+
+    log_path=$(build_log_path "$file_prefix" "$pane_id") ||
+        fail_with_message "$key_label" "$log_path"
+    mkdir_error=$(ensure_log_dir) ||
+        fail_with_message "$key_label" "$mkdir_error"
+
+    # $(...) drops trailing newlines, which trims the blank rows below the
+    # last line of output.
+    captured_text=$(tmux capture-pane -p -J -t "$pane_id" "$@" 2>&1) ||
+        fail_with_message "$key_label" "$captured_text"
+    write_error=$(printf '%s\n' "$captured_text" 2>&1 > "$log_path") ||
+        fail_with_message "$key_label" \
+            "cannot write $(format_short_path "$log_path"):" \
+            "$(format_error_reason "$write_error")"
+
+    line_count=$(wc -l < "$log_path" | tr -d ' ')
+    show_message "Saved $scope to $(format_short_path "$log_path")" \
+        "($line_count lines)"
+}
+
+# Stops the pane's live log and reports which file it went to.
+stop_live_log() {
+    pane_id="$1"
+
+    log_path=$(tmux show-options -pqv -t "$pane_id" @log_file)
+    tmux pipe-pane -t "$pane_id"
+    tmux set-option -pu -t "$pane_id" @log_file
+
+    if [ -z "$log_path" ]; then
+        show_message "Logging stopped"
+        return
+    fi
+
+    line_count=$(wc -l < "$log_path" 2>/dev/null | tr -d ' ')
+    show_message "Logging stopped: $(format_short_path "$log_path")" \
+        "(${line_count:-0} lines)"
+}
+
+# Starts piping everything the pane prints, with terminal codes removed,
+# to a new log file. sed -u writes each line at once, so `tail -f` works.
+start_live_log() {
+    pane_id="$1"
+
+    log_path=$(build_log_path "tmux-" "$pane_id") ||
+        fail_with_message "O" "$log_path"
+    mkdir_error=$(ensure_log_dir) ||
+        fail_with_message "O" "$mkdir_error"
+    write_error=$( (: >> "$log_path") 2>&1) ||
+        fail_with_message "O" \
+            "cannot write $(format_short_path "$log_path"):" \
+            "$(format_error_reason "$write_error")"
+
+    # LC_ALL=C: in UTF-8 locales GNU sed's [@-~] range does not match the
+    # ASCII bytes it should; byte mode also passes UTF-8 text through.
+    pipe_command="exec env LC_ALL=C sed -u -E '$STRIP_TERMINAL_CODES'"
+    pipe_command="$pipe_command >> $(quote_for_shell "$log_path")"
+    pipe_error=$(tmux pipe-pane -t "$pane_id" "$pipe_command" 2>&1) ||
+        fail_with_message "O" "$pipe_error"
+
+    tmux set-option -p -t "$pane_id" @log_file "$log_path"
+    show_message "Logging to $(format_short_path "$log_path")" \
+        "(prefix O to stop)"
+}
+
+# Starts or stops the live log, based on whether tmux reports an open pipe
+# for the pane (not on remembered state, which goes stale when panes close).
+toggle_live_log() {
+    pane_id="$1"
+
+    is_piping=$(tmux display-message -p -t "$pane_id" '#{pane_pipe}' 2>&1) ||
+        fail_with_message "O" "$is_piping"
+
+    if [ "$is_piping" = "1" ]; then
+        stop_live_log "$pane_id"
+    else
+        start_live_log "$pane_id"
+    fi
+}
+
+#-------------------------------------------------------------------------------
+# Entry point
+#-------------------------------------------------------------------------------
+
+main() {
+    if [ "$#" -ne 2 ]; then
+        printf '%s\n' "$USAGE" >&2
+        exit 2
+    fi
+
+    action="$1"
+    pane_id="$2"
+
+    case "$action" in
+        screen | history)
+            save_pane_capture "$action" "$pane_id"
+            ;;
+        toggle)
+            toggle_live_log "$pane_id"
+            ;;
+        *)
+            printf 'tmux-pane-log: unknown action: %s\n%s\n' \
+                "$action" "$USAGE" >&2
+            exit 2
+            ;;
+    esac
+}
+
+main "$@"
