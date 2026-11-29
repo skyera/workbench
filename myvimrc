@@ -261,6 +261,14 @@ autocmd BufReadPost *
 
 " --- Tmux Navigator ---
 let g:tmux_navigator_no_mappings = 1
+
+" Terminals send Alt-x as Esc followed by x; teach Vim to read that as <M-x>.
+" A short ttimeoutlen keeps a plain Esc from waiting for a following key.
+set ttimeout ttimeoutlen=50
+for s:key in ['h', 'j', 'k', 'l']
+    execute "set <M-" . s:key . ">=\e" . s:key
+endfor
+
 nnoremap <silent> <M-h> :TmuxNavigateLeft<cr>
 nnoremap <silent> <M-j> :TmuxNavigateDown<cr>
 nnoremap <silent> <M-k> :TmuxNavigateUp<cr>

@@ -121,11 +121,13 @@ vim.keymap.set("n", "<leader>uf", function()
     vim.notify("Diagnostic float: " .. state)
 end, { desc = "Toggle diagnostic float" })
 
--- Tmux Navigator
-vim.keymap.set("n", "<M-h>", ":TmuxNavigateLeft<cr>", { silent = true })
-vim.keymap.set("n", "<M-j>", ":TmuxNavigateDown<cr>", { silent = true })
-vim.keymap.set("n", "<M-k>", ":TmuxNavigateUp<cr>", { silent = true })
-vim.keymap.set("n", "<M-l>", ":TmuxNavigateRight<cr>", { silent = true })
+-- Tmux Navigator: Alt-hjkl moves between splits, and on to tmux panes at the
+-- edge, in normal, insert and terminal mode. <Cmd> keeps the current mode.
+local NAVIGATE_MODES = { "n", "i", "t" }
+vim.keymap.set(NAVIGATE_MODES, "<M-h>", "<Cmd>TmuxNavigateLeft<CR>")
+vim.keymap.set(NAVIGATE_MODES, "<M-j>", "<Cmd>TmuxNavigateDown<CR>")
+vim.keymap.set(NAVIGATE_MODES, "<M-k>", "<Cmd>TmuxNavigateUp<CR>")
+vim.keymap.set(NAVIGATE_MODES, "<M-l>", "<Cmd>TmuxNavigateRight<CR>")
 
 -- Legacy fzf.vim Mappings (supporting both <leader>V* and <leader>v* namespaces to prevent blocking fzf-lua and snacks.nvim)
 vim.keymap.set("n", "<leader>F", ":FzfFiles<CR>", { silent = true, desc = "FZF Files (Vim)" })

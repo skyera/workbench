@@ -373,6 +373,11 @@ return {
   {
     "christoomey/vim-tmux-navigator",
     event = "VeryLazy",
+    init = function()
+      -- Navigate with Alt-hjkl only (config/keymaps.lua), matching myvimrc;
+      -- keep Ctrl-hjkl free for their defaults and LSP signature help.
+      vim.g.tmux_navigator_no_mappings = 1
+    end,
   },
   {
     "tmhedberg/SimpylFold",
