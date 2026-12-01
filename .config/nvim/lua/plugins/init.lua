@@ -719,6 +719,9 @@ return {
           "--header-insertion=never",
           "--pch-storage=disk",
           "-j=4",
+          -- nvim logs all server stderr at ERROR level, so clangd's default
+          -- info logging grew lsp.log without bound; keep only its errors.
+          "--log=error",
         },
       }
 
