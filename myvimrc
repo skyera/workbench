@@ -327,12 +327,11 @@ command! -nargs=* -bang FzfRG call RipgrepFzf(<q-args>, <bang>0)
 command! -nargs=* -bang FRG call RipgrepFzf(<q-args>, <bang>0)
 command! -bang -nargs=* Frg call fzf#vim#grep("rg --column --line-number --no-heading --color=always --smart-case ".<q-args>, 1, fzf#vim#with_preview({}, 'down:50%'), <bang>0)
 
-" fzf.vim Mappings (supporting <leader>F/<leader>g, <leader>V*, and lowercase <leader>v*)
+" fzf.vim mappings. No bare <leader>b/t/l: other maps start with those keys
+" (\ll \lb \lf, \tb \tfix, bufexplorer's \be...), so Vim would wait
+" 'timeoutlen' before running them. Use the <leader>v*/V* forms instead.
 nnoremap <silent> <leader>F :FzfFiles<CR>
 nnoremap <silent> <leader>g :FzfRG<CR>
-nnoremap <silent> <leader>b :FzfBuffers<CR>
-nnoremap <silent> <leader>t :FzfTags<CR>
-nnoremap <silent> <leader>l :FzfLines<CR>
 nnoremap <silent> <leader>lb :FzfBLines<CR>
 nnoremap <silent> <leader>tb :FzfBTags<CR>
 
