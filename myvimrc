@@ -2,7 +2,6 @@
 " 1. PREAMBLE & PLUGINS
 " =============================================================================
 set nocompatible
-filetype off
 
 call plug#begin()
 Plug 'tiagofumo/vim-nerdtree-syntax-highlight'
