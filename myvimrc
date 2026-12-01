@@ -301,7 +301,12 @@ nnoremap <silent> <M-l> :TmuxNavigateRight<cr>
 let g:fzf_command_prefix = 'Fzf'
 let g:fzf_layout = { 'window': { 'width': 0.9, 'height': 0.9 } }
 let g:fzf_preview_window = ['down:50%', 'ctrl-/']
-let $FZF_DEFAULT_OPTS=$FZF_DEFAULT_OPTS . ' --layout=reverse --bind "ctrl-q:select-all+accept,ctrl-a:select-all,ctrl-d:deselect-all"'
+" Appended once only, so re-sourcing this file does not repeat the options.
+let s:fzf_extra_opts = ' --layout=reverse'
+    \ . ' --bind "ctrl-q:select-all+accept,ctrl-a:select-all,ctrl-d:deselect-all"'
+if stridx($FZF_DEFAULT_OPTS, s:fzf_extra_opts) < 0
+    let $FZF_DEFAULT_OPTS = $FZF_DEFAULT_OPTS . s:fzf_extra_opts
+endif
 
 " Use Ripgrep for native :grep if available
 if executable('rg')
