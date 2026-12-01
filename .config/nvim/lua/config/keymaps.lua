@@ -79,6 +79,22 @@ local function insert_divider_line()
     vim.api.nvim_win_set_cursor(0, { row + 1, 0 })
 end
 
+-- Copies the current buffer's absolute path to the system clipboard ("+).
+-- "* would be the X11 primary selection, which Ctrl-V does not paste.
+local function copy_file_path()
+  local path = vim.fn.expand("%:p")
+  if path == "" then
+    vim.notify(
+      "No file path to copy: this buffer has no name",
+      vim.log.levels.WARN
+    )
+    return
+  end
+
+  vim.fn.setreg("+", path)
+  vim.notify("Copied path: " .. path)
+end
+
 -- General mappings
 vim.keymap.set("n", "<leader>ll", ":LUBufs<cr>", { silent = true })
 vim.keymap.set("n", "<F6>", ":cn<cr>")
@@ -101,7 +117,9 @@ vim.keymap.set("n", "<F2>", format_xml, { desc = "Format XML with xmllint" })
 vim.keymap.set("n", "<F12>", "<Esc>:syntax sync fromstart<CR>")
 vim.keymap.set("n", "<space>", "za")
 vim.keymap.set("v", "<space>", "zf")
-vim.keymap.set("n", "<leader>cp", ':let @* = expand("%:p")<cr>', { desc = "Copy Full File Path" })
+vim.keymap.set("n", "<leader>cp", copy_file_path, {
+  desc = "Copy Full File Path",
+})
 vim.keymap.set("n", "<leader>-", insert_divider_line, {
     desc = "Insert 80-column comment divider",
 })
