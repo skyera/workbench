@@ -111,8 +111,8 @@ vim.cmd([[
   command! -bang -nargs=* Frg call fzf#vim#grep("rg --column --line-number --no-heading --color=always --smart-case ".<q-args>, 1, fzf#vim#with_preview({}, 'down:50%'), <bang>0)
 ]])
 
--- Theme settings
-pcall(vim.cmd, "colorscheme catppuccin")
+-- Theme: the colorscheme itself is applied in the catppuccin plugin spec
+-- (lua/plugins/init.lua), once lazy.nvim has put the plugin on 'rtp'.
 vim.opt.background = "dark"
 
 -- Auto-restore cursor position

@@ -1,6 +1,15 @@
 return {
   -- Core & UI
-  { "catppuccin/nvim", name = "catppuccin", priority = 1000 },
+  {
+    "catppuccin/nvim",
+    name = "catppuccin",
+    priority = 1000,
+    -- Applied here, not in options.lua: before lazy.setup() the plugin is not
+    -- on 'rtp' yet, and nvim's bundled colors/catppuccin.vim loads instead.
+    config = function()
+      vim.cmd.colorscheme("catppuccin-mocha")
+    end,
+  },
   "ellisonleao/gruvbox.nvim",
   "rafi/awesome-vim-colorschemes",
   "ryanoasis/vim-devicons",
