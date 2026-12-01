@@ -55,7 +55,9 @@ return {
         },
       },
       dim = { enabled = true },
-      explorer = { enabled = true },
+      -- oil.nvim owns directory buffers (`nvim .`, `-`); the snacks explorer
+      -- stays available through its picker without taking over netrw.
+      explorer = { enabled = true, replace_netrw = false },
       git = { enabled = true },
       indent = { enabled = false, only_scope = true },
       input = { enabled = true },
@@ -309,6 +311,9 @@ return {
     config = function()
       require("nvim-tree").setup({
         view = { width = 30, preserve_window_proportions = true },
+        -- Leave directory buffers to oil.nvim, even after nvim-tree loads.
+        hijack_netrw = false,
+        hijack_directories = { enable = false },
         actions = { open_file = { resize_window = false } },
       })
     end,
