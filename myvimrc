@@ -74,7 +74,7 @@ set history=10000
 set backspace=indent,eol,start
 set mouse=a
 set nobackup
-set showmode
+set noshowmode " lightline already shows the mode
 set completeopt=menu
 set laststatus=2
 " Ensure centralized swap directory exists
