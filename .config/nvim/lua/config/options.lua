@@ -41,14 +41,12 @@ vim.opt.wrapscan = true
 vim.opt.cinoptions = "g-1"
 vim.opt.listchars = { tab = "▸ ", trail = "·", extends = "❯", precedes = "❮", nbsp = "␣" }
 
--- Clipboard logic
-if vim.fn.has("clipboard") == 1 then
-  if vim.fn.has("unnamedplus") == 1 then
-    vim.opt.clipboard = "unnamedplus"
-  else
-    vim.opt.clipboard = "unnamed"
-  end
-end
+-- Use the system clipboard. Set after startup without has("clipboard"):
+-- that check loads the clipboard provider, whose tool search costs ~100 ms.
+-- The provider now loads on the first yank or paste instead.
+vim.schedule(function()
+  vim.opt.clipboard = "unnamedplus"
+end)
 
 -- Font settings
 if vim.fn.has("win32") == 1 then
