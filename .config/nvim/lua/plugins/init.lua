@@ -498,22 +498,48 @@ return {
         return {}, reason
       end
 
-      -- Looks up `word` in the man pages (section 3 first, then any section).
-      -- Returns lines on success, or nil plus the reason it failed.
-      local function man_page_lines(word)
+      local MAN_TIMEOUT_MS = 3000
+
+      -- Looks up `word` in the man pages (section 3 first, then any section)
+      -- without blocking the editor. Calls on_done(lines) on success, or
+      -- on_done(nil, reason) on failure. on_done may run in a fast (libuv)
+      -- context, so it must vim.schedule() any editor or UI work.
+      local function fetch_man_page_lines(word, on_done)
         if vim.fn.executable("man") == 0 then
-          return nil, "man not installed"
+          on_done(nil, "man not installed")
+          return
         end
 
         local attempts = { { "man", "3", word }, { "man", word } }
-        for _, command in ipairs(attempts) do
-          local result = vim.system(command, { text = true }):wait(3000)
-          if result.code == 0 and result.stdout and result.stdout ~= "" then
-            return vim.split(result.stdout, "\n", { plain = true }), nil
+        local failure_reason = "no man entry"
+
+        local function run_attempt(index)
+          local command = attempts[index]
+          if not command then
+            on_done(nil, failure_reason)
+            return
           end
+
+          local options = { text = true, timeout = MAN_TIMEOUT_MS }
+          vim.system(command, options, function(result)
+            local stdout = result.stdout or ""
+            if result.code == 0 and stdout ~= "" then
+              on_done(vim.split(stdout, "\n", { plain = true }))
+              return
+            end
+
+            -- vim.system() kills a timed-out man with a signal.
+            if result.signal ~= 0 then
+              failure_reason = string.format(
+                "man timed out after %d ms",
+                MAN_TIMEOUT_MS
+              )
+            end
+            run_attempt(index + 1)
+          end)
         end
 
-        return nil, "no man entry"
+        run_attempt(1)
       end
 
       -- Shows `lines` in the top hover window, reusing it when still open.
@@ -544,28 +570,46 @@ return {
           return
         end
 
-        vim.lsp.buf_request_all(bufnr, "textDocument/hover", position_params_for, function(results)
+        -- Shows the man page, or explains why neither source had docs.
+        local function show_man_page_or_reason(lsp_reason)
+          fetch_man_page_lines(word, function(man_lines, man_reason)
+            vim.schedule(function()
+              if man_lines then
+                show_in_hover_window(man_lines, "man")
+                return
+              end
+
+              vim.notify(
+                string.format(
+                  "No documentation found for '%s' (LSP: %s; man: %s)",
+                  word,
+                  lsp_reason,
+                  man_reason
+                ),
+                vim.log.levels.INFO
+              )
+            end)
+          end)
+        end
+
+        local function show_hover_results(results)
           local lines, lsp_reason = first_hover(results)
-          local filetype = "markdown"
-          local man_reason = nil
-
           if vim.tbl_isempty(lines) then
-            lines, man_reason = man_page_lines(word)
-            filetype = "man"
-          end
-
-          if not lines or vim.tbl_isempty(lines) then
-            vim.notify(
-              string.format("No documentation found for '%s' (LSP: %s; man: %s)", word, lsp_reason, man_reason),
-              vim.log.levels.INFO
-            )
+            show_man_page_or_reason(lsp_reason)
             return
           end
 
           vim.schedule(function()
-            show_in_hover_window(lines, filetype)
+            show_in_hover_window(lines, "markdown")
           end)
-        end)
+        end
+
+        vim.lsp.buf_request_all(
+          bufnr,
+          "textDocument/hover",
+          position_params_for,
+          show_hover_results
+        )
       end
 
       -- Collects LSP locations from the first server that returned any.
