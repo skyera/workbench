@@ -473,7 +473,12 @@ set nofoldenable
 
 augroup terra_files
   autocmd!
-  autocmd BufRead,BufNewFile *.t setlocal filetype=terra
+  " .t is also used by Perl tests and nroff; only claim files that Vim's own
+  " detection did not identify as either (it would otherwise pick TADS).
+  autocmd BufRead,BufNewFile *.t
+      \ if index(['perl', 'nroff'], &filetype) < 0 |
+      \     setlocal filetype=terra |
+      \ endif
   autocmd FileType terra setlocal nocindent commentstring=--\ %s comments=:--
 augroup END
 
