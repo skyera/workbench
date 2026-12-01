@@ -335,23 +335,24 @@ nnoremap <silent> <leader>g :FzfRG<CR>
 nnoremap <silent> <leader>lb :FzfBLines<CR>
 nnoremap <silent> <leader>tb :FzfBTags<CR>
 
-" <leader>V* namespace mappings
-nnoremap <silent> <leader>Vf :FzfFiles<CR>
-nnoremap <silent> <leader>Vg :FzfRG<CR>
-nnoremap <silent> <leader>Vb :FzfBuffers<CR>
-nnoremap <silent> <leader>Vt :FzfTags<CR>
-nnoremap <silent> <leader>Vl :FzfLines<CR>
-nnoremap <silent> <leader>VL :FzfBLines<CR>
-nnoremap <silent> <leader>VT :FzfBTags<CR>
-
-" Lowercase <leader>v* aliases (faster typing, avoids Shift delay and accidental Visual mode trigger)
-nnoremap <silent> <leader>vf :FzfFiles<CR>
-nnoremap <silent> <leader>vg :FzfRG<CR>
-nnoremap <silent> <leader>vb :FzfBuffers<CR>
-nnoremap <silent> <leader>vt :FzfTags<CR>
-nnoremap <silent> <leader>vl :FzfLines<CR>
-nnoremap <silent> <leader>vL :FzfBLines<CR>
-nnoremap <silent> <leader>vT :FzfBTags<CR>
+" Each key is mapped under both <leader>V and <leader>v: lowercase is faster
+" to type and avoids the Shift delay.
+let s:fzf_vim_mappings = {
+    \ 'f': 'FzfFiles',
+    \ 'g': 'FzfRG',
+    \ 'b': 'FzfBuffers',
+    \ 't': 'FzfTags',
+    \ 'l': 'FzfLines',
+    \ 'L': 'FzfBLines',
+    \ 'T': 'FzfBTags',
+    \ }
+for [s:key, s:command] in items(s:fzf_vim_mappings)
+    for s:prefix in ['V', 'v']
+        execute 'nnoremap <silent> <leader>' . s:prefix . s:key
+            \ . ' :' . s:command . '<CR>'
+    endfor
+endfor
+unlet s:key s:command s:prefix
 
 " --- ALE (Linting/Fixing) ---
 let g:ale_fixers = {
