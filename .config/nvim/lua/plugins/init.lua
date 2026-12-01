@@ -317,6 +317,8 @@ return {
   -- Coding
   {
     "dhananjaylatkar/cscope_maps.nvim",
+    -- `cmd` is not redundant with `event`: in an nvim started without a file,
+    -- :Cs must still load the plugin to query the cscope database in cwd.
     cmd = { "Cscope", "Cs", "Cstag", "CsPrompt", "CsStackView" },
     event = { "BufReadPre", "BufNewFile" },
     config = function() require("cscope_maps").setup({ prefix = "<C-\\>", skip_input_prompt = true }) end,
@@ -330,7 +332,6 @@ return {
   },
   {
     "lewis6991/gitsigns.nvim",
-    cmd = { "Gitsigns" },
     event = { "BufReadPre", "BufNewFile" },
     opts = {
       signs = {
