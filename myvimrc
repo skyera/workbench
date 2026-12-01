@@ -623,12 +623,6 @@ if !has('gui_running')
     nnoremap <leader>lf :Lf<CR>
 endif
 
-" --- External Tools (Webdevicons) ---
-
-if exists('g:loaded_webdevicons')
-    call webdevicons#refresh() 
-endif
-
 " --- Vimwiki ---
 let g:vimwiki_list = [{
   \ 'path': '~/vimwiki/',
