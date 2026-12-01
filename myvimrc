@@ -29,6 +29,8 @@ endif
 Plug 'jlanzarotta/bufexplorer'
 Plug 'vim-scripts/Color-Scheme-Explorer'
 Plug 'yegappan/mru'
+" MRU's menu refresh raises E328 in terminal Vim; the menu is unused here.
+let MRU_Add_Menu = 0
 Plug 'vim-scripts/a.vim'
 Plug 'majutsushi/tagbar'
 Plug 'vimwiki/vimwiki'
