@@ -148,12 +148,32 @@ vim.api.nvim_create_autocmd("FileType", {
     end,
 })
 
+-- `.t` is shared by nroff, Perl tests and Terra. Keep nvim's own nroff and
+-- Perl checks, and use Terra (instead of nvim's TADS) for everything else.
+local PERL_TEST_DIRS = { t = true, xt = true }
+
+local function detect_t_filetype(path, bufnr)
+  -- nvim's own t/ and xt/ check compares the whole dirname, so it misses
+  -- absolute paths such as /repo/t/basic.t; check the parent's name here.
+  local parent_dir_name = vim.fs.basename(vim.fs.dirname(path))
+  if PERL_TEST_DIRS[parent_dir_name] then
+    return "perl"
+  end
+
+  local has_detect, detect = pcall(require, "vim.filetype.detect")
+  if not has_detect then
+    return "terra"
+  end
+
+  return detect.nroff(path, bufnr) or detect.perl(path, bufnr) or "terra"
+end
+
 -- FileType specific settings
 -- Filename detection also handles new or empty memory-tool logs.
 vim.filetype.add({
   -- Built-in generic log syntax; specific patterns below take priority.
   extension = {
-    t = "terra",
+    t = detect_t_filetype,
     log = function(_, bufnr)
       local filetype = vim.bo[bufnr].filetype
       return filetype ~= "" and filetype or "log"
