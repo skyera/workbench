@@ -147,24 +147,29 @@ vim.keymap.set(NAVIGATE_MODES, "<M-j>", "<Cmd>TmuxNavigateDown<CR>")
 vim.keymap.set(NAVIGATE_MODES, "<M-k>", "<Cmd>TmuxNavigateUp<CR>")
 vim.keymap.set(NAVIGATE_MODES, "<M-l>", "<Cmd>TmuxNavigateRight<CR>")
 
--- Legacy fzf.vim Mappings (supporting both <leader>V* and <leader>v* namespaces to prevent blocking fzf-lua and snacks.nvim)
-vim.keymap.set("n", "<leader>F", ":FzfFiles<CR>", { silent = true, desc = "FZF Files (Vim)" })
-vim.keymap.set("n", "<leader>Vf", ":FzfFiles<CR>", { silent = true, desc = "FZF Files (Vim)" })
-vim.keymap.set("n", "<leader>Vg", ":FzfRG<CR>", { silent = true, desc = "FZF Ripgrep (Vim)" })
-vim.keymap.set("n", "<leader>Vb", ":FzfBuffers<CR>", { silent = true, desc = "FZF Buffers (Vim)" })
-vim.keymap.set("n", "<leader>Vt", ":FzfTags<CR>", { silent = true, desc = "FZF Tags (Vim)" })
-vim.keymap.set("n", "<leader>Vl", ":FzfLines<CR>", { silent = true, desc = "FZF Lines (Vim)" })
-vim.keymap.set("n", "<leader>VL", ":FzfBLines<CR>", { silent = true, desc = "FZF Buffer Lines (Vim)" })
-vim.keymap.set("n", "<leader>VT", ":FzfBTags<CR>", { silent = true, desc = "FZF Buffer Tags (Vim)" })
+-- Legacy fzf.vim mappings, kept off the <leader>f* (fzf-lua) and <leader>s*
+-- (snacks) namespaces. Each key is mapped under both <leader>V and
+-- <leader>v: lowercase is faster to type and avoids the Shift delay.
+local FZF_VIM_MAPPINGS = {
+  { key = "f", command = "FzfFiles", desc = "FZF Files (Vim)" },
+  { key = "g", command = "FzfRG", desc = "FZF Ripgrep (Vim)" },
+  { key = "b", command = "FzfBuffers", desc = "FZF Buffers (Vim)" },
+  { key = "t", command = "FzfTags", desc = "FZF Tags (Vim)" },
+  { key = "l", command = "FzfLines", desc = "FZF Lines (Vim)" },
+  { key = "L", command = "FzfBLines", desc = "FZF Buffer Lines (Vim)" },
+  { key = "T", command = "FzfBTags", desc = "FZF Buffer Tags (Vim)" },
+}
 
--- Lowercase <leader>v* aliases (faster typing, avoids Shift delay and accidental Visual mode trigger on timeout)
-vim.keymap.set("n", "<leader>vf", ":FzfFiles<CR>", { silent = true, desc = "FZF Files (Vim)" })
-vim.keymap.set("n", "<leader>vg", ":FzfRG<CR>", { silent = true, desc = "FZF Ripgrep (Vim)" })
-vim.keymap.set("n", "<leader>vb", ":FzfBuffers<CR>", { silent = true, desc = "FZF Buffers (Vim)" })
-vim.keymap.set("n", "<leader>vt", ":FzfTags<CR>", { silent = true, desc = "FZF Tags (Vim)" })
-vim.keymap.set("n", "<leader>vl", ":FzfLines<CR>", { silent = true, desc = "FZF Lines (Vim)" })
-vim.keymap.set("n", "<leader>vL", ":FzfBLines<CR>", { silent = true, desc = "FZF Buffer Lines (Vim)" })
-vim.keymap.set("n", "<leader>vT", ":FzfBTags<CR>", { silent = true, desc = "FZF Buffer Tags (Vim)" })
+vim.keymap.set("n", "<leader>F", ":FzfFiles<CR>", {
+  silent = true,
+  desc = "FZF Files (Vim)",
+})
+for _, mapping in ipairs(FZF_VIM_MAPPINGS) do
+  local rhs = ":" .. mapping.command .. "<CR>"
+  local options = { silent = true, desc = mapping.desc }
+  vim.keymap.set("n", "<leader>V" .. mapping.key, rhs, options)
+  vim.keymap.set("n", "<leader>v" .. mapping.key, rhs, options)
+end
 
 -- Note: Snacks.picker (<leader>s*) and Snacks utilities (<leader>h, <leader>z, <leader>lg, <c-/>) keymaps
 -- are defined in lua/plugins/init.lua under the snacks.nvim plugin spec to leverage lazy.nvim lazy-loading.
