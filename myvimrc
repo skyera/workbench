@@ -270,10 +270,13 @@ map <MiddleMouse> <Nop>
 imap <MiddleMouse> <Nop>
 
 " --- Restore Cursor Position ---
-autocmd BufReadPost *
-    \ if line("'\"") > 1 && line("'\"") <= line("$") |
-    \   exe "normal! g`\"" |
-    \ endif
+augroup restore_cursor_position
+    autocmd!
+    autocmd BufReadPost *
+        \ if line("'\"") > 1 && line("'\"") <= line("$") |
+        \   exe "normal! g`\"" |
+        \ endif
+augroup END
 
 " --- Tmux Navigator ---
 let g:tmux_navigator_no_mappings = 1
@@ -454,8 +457,10 @@ augroup valgrind_logs
     autocmd BufNewFile *.log setfiletype log
 augroup END
 
-autocmd FileType javascript setlocal shiftwidth=2 tabstop=2
-autocmd FileType html setlocal shiftwidth=2 tabstop=2
+augroup web_indent
+    autocmd!
+    autocmd FileType javascript,html setlocal shiftwidth=2 tabstop=2
+augroup END
 
 " Python folding comes from SimpylFold; open files unfolded, `zi` toggles folds.
 let g:SimpylFold_docstring_preview = 1
@@ -622,7 +627,10 @@ let g:vimwiki_list = [{
   \ }]
 let g:vimwiki_hl_headers = 1
 let g:vimwiki_hl_cb_checked = 1
-au FileType vimwiki silent! iunmap <buffer> <Tab>
+augroup vimwiki_tab
+    autocmd!
+    autocmd FileType vimwiki silent! iunmap <buffer> <Tab>
+augroup END
 
 " Vimwiki Shortcuts
 nmap <leader>wt <Plug>VimwikiMakeDiaryNote
