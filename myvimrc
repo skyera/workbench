@@ -228,7 +228,22 @@ endif
 noremap <F12> <Esc>:syntax sync fromstart<CR>
 nnoremap <space> za
 vnoremap <space> zf
-nmap <leader>cp :let @* = expand("%:p")<cr>
+
+" Copies the buffer's absolute path to the system clipboard ("+). "* would be
+" the X11 primary selection, which Ctrl-V does not paste.
+function! s:CopyFilePath() abort
+    let l:path = expand('%:p')
+    if empty(l:path)
+        echohl WarningMsg
+        echom 'No file path to copy: this buffer has no name'
+        echohl None
+        return
+    endif
+
+    call setreg('+', l:path)
+    echom 'Copied path: ' . l:path
+endfunction
+nnoremap <silent> <leader>cp :call <SID>CopyFilePath()<CR>
 
 " Inserts an 80-column comment divider below the cursor, built from the
 " buffer's 'commentstring': '-- ====', or '/* ==== */' for block styles.
