@@ -19,7 +19,6 @@ if has('nvim')
     Plug 'ibhagwan/fzf-lua', {'do': ':UpdateRemotePlugins'}
     Plug 'goolord/alpha-nvim'
 else
-    Plug 'vim-scripts/cscope_macros.vim'
     Plug 'ojroques/vim-oscyank', { 'branch': 'main' }
     Plug 'mhinz/vim-startify'
 endif
@@ -461,9 +460,42 @@ let g:tagbar_type_typescript = {
 \ }
 
 " --- Classic Vim Cscope ---
-if !has('nvim')
+" Replaces the vim-scripts/cscope_macros.vim plugin (2001). It had no load
+" guard, so vim-plug's post-install reload re-added the database (E568), and
+" its 'set csto=0' overrode cscopetagorder below.
+if !has('nvim') && has('cscope')
+    set cscopetag
     set cscopequickfix=s-,c-,d-,i-,t-,e-
     set cscopetagorder=1
+
+    " Add the cwd cscope.out (else $CSCOPE_DB) once; re-sourcing this file
+    " must not add a duplicate database.
+    if cscope_connection() == 0
+        if filereadable('cscope.out')
+            silent cs add cscope.out
+        elseif $CSCOPE_DB != ''
+            silent cs add $CSCOPE_DB
+        endif
+    endif
+    set cscopeverbose
+
+    " <C-\>x find, <C-@>x find in split, <C-@><C-@>x find in vertical split.
+    " s=symbol g=definition c=callers t=text e=egrep f=file i=includers
+    " d=callees. f and i look up the file name under the cursor.
+    for s:query in split('s g c t e f i d')
+        let s:target = s:query =~# '[fi]' ? '<cfile>' : '<cword>'
+        let s:arg = '<C-R>=expand("' . s:target . '")<CR><CR>'
+        execute 'nnoremap <C-\>' . s:query
+            \ . ' :cs find ' . s:query . ' ' . s:arg
+        execute 'nnoremap <C-@>' . s:query
+            \ . ' :scs find ' . s:query . ' ' . s:arg
+        execute 'nnoremap <C-@><C-@>' . s:query
+            \ . ' :vert scs find ' . s:query . ' ' . s:arg
+    endfor
+    unlet s:query s:target s:arg
+endif
+
+if !has('nvim')
     set ttymouse=sgr
 endif
 
