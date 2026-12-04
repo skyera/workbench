@@ -271,6 +271,7 @@ if IS_WINDOWS then
         } BLENDFUNCTION;
 
         ATOM RegisterClassW(const WNDCLASSW* lpWndClass);
+        BOOL UnregisterClassW(const wchar_t* lpClassName, HINSTANCE hInstance);
         HWND CreateWindowExW(DWORD dwExStyle, const wchar_t* lpClassName,
                              const wchar_t* lpWindowName, DWORD dwStyle, int X, int Y,
                              int nWidth, int nHeight, HWND hWndParent, HMENU hMenu,
@@ -1700,10 +1701,28 @@ function loupe.draw(dc, source_dc, options)
     return panel_left, panel_top, panel_width, panel_height
 end
 
--- Module-level anchor for the active WNDPROC callback. RegisterClassW stores
--- only a raw pointer, and LuaJIT may collect a callback cdata once its local
--- is no longer referenced, which would panic on the next delivered message.
-local active_window_proc
+-- WNDPROC callback bookkeeping for the selector and editor windows.
+-- `window_procs.active` is the module-level anchor for the active callback:
+-- RegisterClassW stores only a raw pointer, and LuaJIT may collect a
+-- callback cdata once its local is no longer referenced, which would panic
+-- on the next delivered message.
+local window_procs = {
+    active = nil,
+}
+
+-- Unregisters a window class and frees its WNDPROC callback once no window
+-- of the class is left. Without this, a second selector or editor in the
+-- same process (--hotkey) gets ERROR_CLASS_ALREADY_EXISTS and its messages
+-- still go to the first run's closure and stale state, and every run leaks
+-- one of LuaJIT's limited callback slots.
+function window_procs.release_class(class_name, wnd_proc_pointer)
+    user32.UnregisterClassW(class_name, nil)
+
+    if window_procs.active == wnd_proc_pointer then
+        window_procs.active = nil
+    end
+    wnd_proc_pointer:free()
+end
 
 local function win_select_region()
     local bounds, bounds_error = win_screen_bounds()
@@ -2240,7 +2259,7 @@ local function win_select_region()
     local class_name = utf8_to_wide("FShotRegionSelect")
     local window_title = utf8_to_wide("fshot region select")
     local wnd_proc_pointer = ffi.cast("WNDPROC", wnd_proc)
-    active_window_proc = wnd_proc_pointer
+    window_procs.active = wnd_proc_pointer
 
     local window_class = ffi.new("WNDCLASSW")
     window_class.style = 0x0003 -- CS_HREDRAW | CS_VREDRAW
@@ -2254,6 +2273,7 @@ local function win_select_region()
         local code = tonumber(kernel32.GetLastError())
         if code ~= ERROR_CLASS_ALREADY_EXISTS then
             release_gdi()
+            window_procs.release_class(class_name, wnd_proc_pointer)
             return nil, "RegisterClassW failed: " .. win_error_message(code)
         end
     end
@@ -2265,6 +2285,7 @@ local function win_select_region()
     if hwnd == nil then
         local reason = win_error_message()
         release_gdi()
+        window_procs.release_class(class_name, wnd_proc_pointer)
         return nil, "CreateWindowExW failed: " .. reason
     end
     overlay_hwnd = hwnd
@@ -2317,6 +2338,7 @@ local function win_select_region()
     if not state.destroyed then
         user32.DestroyWindow(hwnd)
     end
+    window_procs.release_class(class_name, wnd_proc_pointer)
 
     local selection = state.selection
     local cancel_reason = state.cancel_reason
@@ -4514,9 +4536,9 @@ local function win_edit_image(image, options)
     local window_title = utf8_to_wide(string.format("fshot editor - %dx%d",
         image_width, image_height))
 
-    -- Anchor the callback for the whole message loop (see active_window_proc).
+    -- Anchor the callback for the whole message loop (see window_procs).
     local wnd_proc_pointer = ffi.cast("WNDPROC", wnd_proc)
-    active_window_proc = wnd_proc_pointer
+    window_procs.active = wnd_proc_pointer
     local window_class = ffi.new("WNDCLASSW")
     window_class.style = 0x0003 -- CS_HREDRAW | CS_VREDRAW
     window_class.lpfnWndProc = wnd_proc_pointer
@@ -4529,6 +4551,7 @@ local function win_edit_image(image, options)
         local code = tonumber(kernel32.GetLastError())
         if code ~= ERROR_CLASS_ALREADY_EXISTS then
             release_resources()
+            window_procs.release_class(class_name, wnd_proc_pointer)
             return nil, "RegisterClassW failed: " .. win_error_message(code)
         end
     end
@@ -4541,6 +4564,7 @@ local function win_edit_image(image, options)
     if hwnd == nil then
         local reason = win_error_message()
         release_resources()
+        window_procs.release_class(class_name, wnd_proc_pointer)
         return nil, "CreateWindowExW failed: " .. reason
     end
 
@@ -4595,6 +4619,7 @@ local function win_edit_image(image, options)
     if not state.destroyed then
         user32.DestroyWindow(hwnd)
     end
+    window_procs.release_class(class_name, wnd_proc_pointer)
 
     release_back_buffer()
     release_resources()
