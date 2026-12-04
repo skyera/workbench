@@ -8,7 +8,9 @@
     - Interactive capture (--select) over a frozen, dimmed desktop: drag a region or
       click the highlighted window under the cursor; Esc or right-click cancels.
     - Global hotkey (--hotkey, default Ctrl+Alt+A) that opens the selector from
-      any app, including over RDP from a Mac (Control+Option+A).
+      any app, including over RDP from a Mac (Control+Option+A). A tray icon
+      shows each result as a notification and offers Capture, Open captures
+      folder, and Quit (--no-tray to omit it).
     - Annotation editor (--edit) with rectangle, ellipse, arrow, text, highlight,
       pixelating redaction, crop, and move tools, palette, line width, undo/redo,
       and save/copy actions. Move selects a shape to drag, resize, delete, or
@@ -44,6 +46,7 @@
     --list-windows       Print visible top-level windows and exit (Windows only).
     --hotkey [COMBO]     Keep running and open the selector whenever COMBO is
                          pressed (default ctrl+alt+a; Windows only).
+    --no-tray            With --hotkey, run without the tray icon.
     --delay MS           Wait MS milliseconds before capturing (to open menus).
     --out PATH           Output file (default: shot-YYYYmmdd-HHMMSS.png inside the
                          configured directory); a path ending in a separator writes
@@ -332,6 +335,62 @@ if IS_WINDOWS then
                         HDC hdcSrc, int xSrc, int ySrc, int wSrc, int hSrc,
                         DWORD rop);
     ]]
+
+    -- Tray icon, popup menu, and shell open (used by --hotkey).
+    ffi.cdef[[
+        typedef struct {
+            DWORD Data1;
+            WORD Data2;
+            WORD Data3;
+            BYTE Data4[8];
+        } GUID;
+
+        typedef struct {
+            DWORD cbSize;
+            HWND hWnd;
+            UINT uID;
+            UINT uFlags;
+            UINT uCallbackMessage;
+            HICON hIcon;
+            wchar_t szTip[128];
+            DWORD dwState;
+            DWORD dwStateMask;
+            wchar_t szInfo[256];
+            UINT uTimeoutOrVersion;
+            wchar_t szInfoTitle[64];
+            DWORD dwInfoFlags;
+            GUID guidItem;
+            HICON hBalloonIcon;
+        } NOTIFYICONDATAW;
+
+        typedef struct {
+            BOOL fIcon;
+            DWORD xHotspot;
+            DWORD yHotspot;
+            HBITMAP hbmMask;
+            HBITMAP hbmColor;
+        } ICONINFO;
+
+        BOOL Shell_NotifyIconW(DWORD dwMessage, NOTIFYICONDATAW* lpData);
+        HINSTANCE ShellExecuteW(HWND hwnd, const wchar_t* lpOperation,
+                                const wchar_t* lpFile, const wchar_t* lpParameters,
+                                const wchar_t* lpDirectory, int nShowCmd);
+
+        HICON CreateIconIndirect(ICONINFO* piconinfo);
+        BOOL DestroyIcon(HICON hIcon);
+        HBITMAP CreateBitmap(int nWidth, int nHeight, UINT nPlanes, UINT nBitCount,
+                             const void* lpBits);
+
+        HMENU CreatePopupMenu(void);
+        BOOL AppendMenuW(HMENU hMenu, UINT uFlags, uintptr_t uIDNewItem,
+                         const wchar_t* lpNewItem);
+        BOOL TrackPopupMenu(HMENU hMenu, UINT uFlags, int x, int y, int nReserved,
+                            HWND hWnd, const RECT* prcRect);
+        BOOL DestroyMenu(HMENU hMenu);
+        BOOL PostMessageW(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam);
+        UINT RegisterWindowMessageW(const wchar_t* lpString);
+        DWORD GetFileAttributesW(const wchar_t* lpFileName);
+    ]]
 else
     ffi.cdef[[
         typedef struct _XDisplay Display;
@@ -488,6 +547,39 @@ hotkey_support.WIN32 = {
     MOD_WIN = 0x0008,
     MOD_NOREPEAT = 0x4000,
     ERROR_HOTKEY_ALREADY_REGISTERED = 1409,
+
+    -- Tray icon (Shell_NotifyIconW), its menu, and ShellExecuteW.
+    WM_NULL = 0x0000,
+    WM_COMMAND = 0x0111,
+    WM_APP = 0x8000,
+    NIM_ADD = 0,
+    NIM_MODIFY = 1,
+    NIM_DELETE = 2,
+    NIF_MESSAGE = 0x01,
+    NIF_ICON = 0x02,
+    NIF_TIP = 0x04,
+    NIF_INFO = 0x10,
+    NIIF_INFO = 1,
+    NIIF_ERROR = 3,
+    NIN_BALLOONUSERCLICK = 0x0405,
+    MF_STRING = 0x0000,
+    MF_SEPARATOR = 0x0800,
+    TPM_RIGHTBUTTON = 0x0002,
+    SM_CXSMICON = 49,
+    SW_SHOWNORMAL = 1,
+    INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF,
+    -- ShellExecuteW returns a value above 32 on success.
+    SHELL_EXECUTE_MIN_SUCCESS = 33,
+}
+
+-- Readable reasons for ShellExecuteW's legacy SE_ERR_* return codes.
+hotkey_support.SHELL_EXECUTE_ERRORS = {
+    [2] = "file not found",
+    [3] = "path not found",
+    [5] = "access denied",
+    [8] = "out of memory",
+    [26] = "sharing violation",
+    [31] = "no application is associated with this file type",
 }
 
 local DT_LEFT = 0x00000000
@@ -532,7 +624,13 @@ Hotkey (Windows only):
                        modifiers (ctrl, alt/option, shift, win) plus A-Z,
                        0-9, F1-F24, or PrintScreen; separate several combos
                        with commas. Default: ctrl+alt+a, typed on a Mac over
-                       RDP as Control+Option+A. Ctrl+C stops listening.
+                       RDP as Control+Option+A.
+                       A tray icon reports each capture as a notification
+                       (click it to open the image); click the icon to
+                       capture, right-click for Open captures folder and
+                       Quit. Ctrl+C also stops, but leaves a stale icon
+                       until the pointer passes over it.
+  --no-tray            Run --hotkey without the tray icon or notifications.
 
 Output:
   --out PATH           Output file, or a directory ending in / or \.
@@ -5710,6 +5808,7 @@ local function parse_options(arguments, config)
         editor_width = EDITOR_WIDTHS[2],
         list_windows = false,
         hotkeys = nil,
+        no_tray = false,
         test = false,
         help = false,
     }
@@ -5843,6 +5942,8 @@ local function parse_options(arguments, config)
                 return nil, "--hotkey: " .. hotkey_error
             end
             options.hotkeys = hotkeys
+        elseif argument == "--no-tray" then
+            options.no_tray = true
         else
             return nil, string.format("unknown option %q (see --help)", argument)
         end
@@ -5906,6 +6007,10 @@ local function parse_options(arguments, config)
         and not options.test and not options.help and not options.list_windows then
         return nil, "--no-file requires --clip or --stdout (or --edit without "
             .. "--no-clip), otherwise the capture would be discarded"
+    end
+
+    if options.no_tray and not options.hotkeys then
+        return nil, "--no-tray only applies to --hotkey"
     end
 
     if options.hotkeys then
@@ -6184,19 +6289,55 @@ function capture_delivery.report_delivery(options, report, delivery)
     end
 end
 
-function capture_delivery.report_exec_failure(options, exec_status, path)
-    io.stderr:write(string.format(
-        "fshot: --exec %q failed with status %s; the image is at %s\n",
-        options.exec, tostring(exec_status), tostring(path)))
+-- Messages the selector and editor return when the user backs out; these
+-- are not failures worth a tray notification.
+capture_delivery.CANCEL_MESSAGES = {
+    ["selection cancelled"] = true,
+    ["edit cancelled"] = true,
+}
+
+-- Writes "fshot: <message>" to stderr. Returns exit code 1 and an outcome
+-- carrying the same message, so the tray can show what went wrong.
+function capture_delivery.fail(message)
+    message = tostring(message)
+    io.stderr:write("fshot: " .. message .. "\n")
+    return 1, {
+        error = message,
+        cancelled = capture_delivery.CANCEL_MESSAGES[message] == true,
+    }
+end
+
+-- Builds the success outcome (what was saved or copied) from the same
+-- `delivery` table report_delivery prints.
+function capture_delivery.outcome_from(delivery)
+    return {
+        path = delivery.path,
+        width = delivery.image.width,
+        height = delivery.image.height,
+        copied = delivery.copied,
+        path_copied = delivery.path_copied,
+        stdout = delivery.stdout,
+    }
+end
+
+-- Reports a failed --exec hook. Returns exit code 1 and an outcome that
+-- keeps the saved path, since the image itself was written.
+function capture_delivery.report_exec_failure(options, exec_status, outcome)
+    local message = string.format(
+        "--exec %q failed with status %s; the image is at %s",
+        options.exec, tostring(exec_status), tostring(outcome.path))
+    io.stderr:write("fshot: " .. message .. "\n")
+
+    outcome.error = message
+    return 1, outcome
 end
 
 -- Opens the annotation editor on `image`; the editor itself saves and
--- copies on accept. Returns the process exit code.
+-- copies on accept. Returns the exit code and the capture outcome.
 function capture_delivery.deliver_edited_image(image, options, report)
     local result, edit_error = win_edit_image(image, options)
     if not result then
-        io.stderr:write("fshot: " .. tostring(edit_error) .. "\n")
-        return 1
+        return capture_delivery.fail(edit_error)
     end
 
     local exec_ok = true
@@ -6205,7 +6346,7 @@ function capture_delivery.deliver_edited_image(image, options, report)
         exec_ok, exec_status = run_exec_hook(options.exec, result.path)
     end
 
-    capture_delivery.report_delivery(options, report, {
+    local delivery = {
         image = {
             width = result.width or image.width,
             height = result.height or image.height,
@@ -6220,13 +6361,15 @@ function capture_delivery.deliver_edited_image(image, options, report)
         copied = result.copied,
         path_copied = result.path_copied,
         stdout = result.stdout,
-    })
+    }
+    capture_delivery.report_delivery(options, report, delivery)
 
+    local outcome = capture_delivery.outcome_from(delivery)
     if not exec_ok then
-        capture_delivery.report_exec_failure(options, exec_status, result.path)
-        return 1
+        return capture_delivery.report_exec_failure(options, exec_status,
+            outcome)
     end
-    return 0
+    return 0, outcome
 end
 
 -- Streams the PNG to stdout or writes it to the resolved output path.
@@ -6295,23 +6438,21 @@ function capture_delivery.copy_capture_to_clipboard(capture, options)
 end
 
 -- Encodes `image`, then writes, copies, runs --exec, and reports it.
--- Returns the process exit code.
+-- Returns the exit code and the capture outcome.
 function capture_delivery.deliver_encoded_image(image, options, report,
                                                 started_at)
     local png, png_size_or_error, compressed = encode_png(image,
         options.compress)
     if not png then
-        io.stderr:write("fshot: PNG encoding failed: "
-            .. tostring(png_size_or_error) .. "\n")
-        return 1
+        return capture_delivery.fail("PNG encoding failed: "
+            .. tostring(png_size_or_error))
     end
     local png_size = png_size_or_error
 
     local stored, path_or_error = capture_delivery.store_encoded_png(png,
         png_size, options)
     if not stored then
-        io.stderr:write("fshot: " .. path_or_error .. "\n")
-        return 1
+        return capture_delivery.fail(path_or_error)
     end
     local output_path = path_or_error
 
@@ -6322,12 +6463,16 @@ function capture_delivery.deliver_encoded_image(image, options, report,
         path = output_path,
     }, options)
     if not copied then
-        io.stderr:write("fshot: " .. copy_error .. "\n")
-        if output_path then
-            io.stderr:write(string.format(
-                "fshot: the image was still written to %s\n", output_path))
+        if not output_path then
+            return capture_delivery.fail(copy_error)
         end
-        return 1
+
+        -- Second stderr line kept as before; the tray shows both facts.
+        local exit_code, outcome = capture_delivery.fail(copy_error)
+        io.stderr:write(string.format(
+            "fshot: the image was still written to %s\n", output_path))
+        outcome.path = output_path
+        return exit_code, outcome
     end
 
     local exec_ok = true
@@ -6336,7 +6481,7 @@ function capture_delivery.deliver_encoded_image(image, options, report,
         exec_ok, exec_status = run_exec_hook(options.exec, output_path)
     end
 
-    capture_delivery.report_delivery(options, report, {
+    local delivery = {
         image = image,
         path = output_path,
         bytes = png_size,
@@ -6345,17 +6490,21 @@ function capture_delivery.deliver_encoded_image(image, options, report,
         copied = copied.image,
         path_copied = copied.path,
         stdout = options.stdout,
-    })
+    }
+    capture_delivery.report_delivery(options, report, delivery)
 
+    local outcome = capture_delivery.outcome_from(delivery)
     if not exec_ok then
-        capture_delivery.report_exec_failure(options, exec_status, output_path)
-        return 1
+        return capture_delivery.report_exec_failure(options, exec_status,
+            outcome)
     end
-    return 0
+    return 0, outcome
 end
 
 -- Waits for --delay, captures the requested target, then saves, copies, and
--- reports it. Returns the process exit code.
+-- reports it. Returns the process exit code and an outcome table: path,
+-- width, height, copied, path_copied, stdout on success; error (and
+-- cancelled) on failure.
 function capture_delivery.capture_and_deliver(options, report)
     if options.delay_ms > 0 then
         io.stderr:write(string.format("fshot: capturing in %d ms...\n",
@@ -6366,8 +6515,7 @@ function capture_delivery.capture_and_deliver(options, report)
     local image, capture_error, started_at =
         capture_delivery.capture_target_image(options)
     if not image then
-        io.stderr:write("fshot: " .. capture_error .. "\n")
-        return 1
+        return capture_delivery.fail(capture_error)
     end
 
     for _, warning in ipairs(image.warnings or {}) do
@@ -6379,6 +6527,510 @@ function capture_delivery.capture_and_deliver(options, report)
     end
     return capture_delivery.deliver_encoded_image(image, options, report,
         started_at)
+end
+
+--------------------------------------------------------------------------------
+-- Tray Icon (hotkey mode)
+--------------------------------------------------------------------------------
+
+-- Tray icon state for one --hotkey session. The WNDPROC is anchored here
+-- rather than in window_procs.active, because the selector and editor
+-- replace that anchor while the tray window stays alive for the session.
+hotkey_support.tray = {
+    CLASS_NAME = "FShotTray",
+    ICON_ID = 1,
+    CALLBACK_MESSAGE = hotkey_support.WIN32.WM_APP + 1,
+    MENU_CAPTURE = 1,
+    MENU_OPEN_FOLDER = 2,
+    MENU_QUIT = 3,
+    -- Windows keeps a balloon up for roughly 5-10 seconds. A capture in
+    -- that window first removes it and waits for the fade-out, so the
+    -- frozen desktop does not include the previous notification.
+    BALLOON_LINGER_MS = 10000,
+    BALLOON_FADE_MS = 300,
+    -- Camera glyph colors (B, G, R) on a 16x16 design grid.
+    BODY_COLOR = { 0x35, 0x39, 0xE5 },
+    LENS_RING_COLOR = { 0xFF, 0xFF, 0xFF },
+    LENS_CENTER_COLOR = { 0x24, 0x21, 0x20 },
+
+    shell32 = nil,
+    hwnd = nil,
+    icon = nil,
+    wnd_proc = nil,
+    class_name = nil,
+    is_icon_added = false,
+    taskbar_created_message = 0,
+    tooltip = "fshot",
+    first_hotkey_name = "",
+    pending_action = nil,
+    last_path = nil,
+    balloon_shown_at = nil,
+}
+
+hotkey_support.tray.MENU_ACTIONS = {
+    [hotkey_support.tray.MENU_CAPTURE] = "capture",
+    [hotkey_support.tray.MENU_OPEN_FOLDER] = "open_folder",
+    [hotkey_support.tray.MENU_QUIT] = "quit",
+}
+
+-- Returns the balloon title, text, and is_error flag for a capture outcome
+-- (see capture_and_deliver), or nil when nothing should be shown: the user
+-- cancelled the selection or the editor.
+function hotkey_support.tray.format_balloon(outcome)
+    if not outcome or outcome.cancelled then
+        return nil
+    end
+
+    if outcome.error then
+        -- Errors may carry a second "fshot:" guidance line for the console;
+        -- the balloon has room for the reason only.
+        local reason = outcome.error:match("^[^\n]*")
+        local title = "fshot: capture failed"
+        if outcome.path then
+            title = "fshot: saved, but a step failed"
+        end
+        return title, reason, true
+    end
+
+    local size = string.format("%dx%d", outcome.width or 0,
+        outcome.height or 0)
+    if not outcome.path then
+        return "fshot: copied to clipboard", size, false
+    end
+
+    local details = size
+    if outcome.path_copied then
+        details = details .. " - path copied"
+    elseif outcome.copied then
+        details = details .. " - copied to clipboard"
+    end
+
+    local file_name = outcome.path:match("([^/\\]+)$") or outcome.path
+    return "fshot: saved " .. file_name, details .. " - click to open", false
+end
+
+-- Tooltip such as "fshot - Ctrl+Alt+A to capture".
+function hotkey_support.tray.format_tooltip(registered)
+    local names = {}
+    for _, hotkey in ipairs(registered) do
+        names[#names + 1] = hotkey.name
+    end
+    return "fshot - " .. table.concat(names, " or ") .. " to capture"
+end
+
+-- Returns the folder "Open captures folder" shows: the folder of the last
+-- capture, else the --out location, else the configured output directory.
+function hotkey_support.tray.find_captures_folder(options, last_path)
+    local path = last_path or options.output
+    if not path then
+        return options.output_dir
+    end
+
+    if path:match("[/\\]$") then
+        local directory = path:gsub("[/\\]+$", "")
+        return directory
+    end
+
+    return path:match("^(.*)[/\\][^/\\]*$") or "."
+end
+
+-- Returns the (B, G, R) color of the camera glyph at design-grid point
+-- (u, v) in [0, 16), or nil where the icon is transparent.
+function hotkey_support.tray.find_icon_color(u, v)
+    local tray = hotkey_support.tray
+    local lens_distance = math.sqrt((u - 8) ^ 2 + (v - 9) ^ 2)
+    if lens_distance <= 2.0 then
+        return tray.LENS_CENTER_COLOR
+    end
+    if lens_distance <= 3.4 then
+        return tray.LENS_RING_COLOR
+    end
+
+    local is_body = u >= 1 and u < 15 and v >= 4.5 and v < 14
+    local is_viewfinder = u >= 4.5 and u < 9 and v >= 2.5 and v < 4.5
+    if is_body or is_viewfinder then
+        return tray.BODY_COLOR
+    end
+    return nil
+end
+
+-- Fills a top-down BGRA buffer of size x size pixels with the camera glyph,
+-- sampling the 16x16 design grid at each pixel center so it scales with
+-- the system's small-icon size (larger at high DPI).
+function hotkey_support.tray.fill_icon_pixels(pixels, size)
+    local tray = hotkey_support.tray
+    for y = 0, size - 1 do
+        for x = 0, size - 1 do
+            local color = tray.find_icon_color((x + 0.5) * 16 / size,
+                (y + 0.5) * 16 / size)
+            local offset = (y * size + x) * 4
+            if color then
+                pixels[offset] = color[1]
+                pixels[offset + 1] = color[2]
+                pixels[offset + 2] = color[3]
+                pixels[offset + 3] = 255
+            end
+        end
+    end
+end
+
+-- Builds the tray HICON at the current small-icon size. Returns the icon
+-- (destroyed by tray.stop) or nil, err.
+function hotkey_support.tray.create_icon()
+    local size = user32.GetSystemMetrics(hotkey_support.WIN32.SM_CXSMICON)
+    if size <= 0 then
+        size = 16
+    end
+
+    -- A 32bpp top-down DIB section starts zeroed: fully transparent.
+    local info = ffi.new("BITMAPINFO")
+    info.bmiHeader.biSize = ffi.sizeof("BITMAPINFOHEADER")
+    info.bmiHeader.biWidth = size
+    info.bmiHeader.biHeight = -size
+    info.bmiHeader.biPlanes = 1
+    info.bmiHeader.biBitCount = 32
+    info.bmiHeader.biCompression = BI_RGB
+    local bits = ffi.new("void*[1]")
+    local color_bitmap = gdi32.CreateDIBSection(nil, info, DIB_RGB_COLORS,
+        bits, nil, 0)
+    if color_bitmap == nil then
+        return nil, "CreateDIBSection failed: " .. win_error_message()
+    end
+    hotkey_support.tray.fill_icon_pixels(ffi.cast("uint8_t*", bits[0]), size)
+
+    -- With per-pixel alpha in the color bitmap the mask is ignored, but
+    -- CreateIconIndirect still requires one.
+    local mask_bitmap = gdi32.CreateBitmap(size, size, 1, 1, nil)
+    local icon_info = ffi.new("ICONINFO")
+    icon_info.fIcon = 1
+    icon_info.hbmMask = mask_bitmap
+    icon_info.hbmColor = color_bitmap
+    local icon = user32.CreateIconIndirect(icon_info)
+    local icon_error = nil
+    if icon == nil then
+        icon_error = win_error_message()
+    end
+
+    -- CreateIconIndirect copies both bitmaps, so they are released here.
+    gdi32.DeleteObject(color_bitmap)
+    if mask_bitmap ~= nil then
+        gdi32.DeleteObject(mask_bitmap)
+    end
+
+    if icon == nil then
+        return nil, "CreateIconIndirect failed: " .. icon_error
+    end
+    return icon
+end
+
+-- Copies UTF-8 `text` into a fixed wchar_t field of `capacity` units,
+-- truncating without splitting a surrogate pair and always terminating.
+function hotkey_support.tray.copy_wide(destination, text, capacity)
+    local wide = utf8_to_wide(text)
+    local length = 0
+    while wide[length] ~= 0 and length < capacity - 1 do
+        length = length + 1
+    end
+
+    local is_cut = wide[length] ~= 0
+    local last_unit = (length > 0) and wide[length - 1] or 0
+    if is_cut and last_unit >= 0xD800 and last_unit <= 0xDBFF then
+        length = length - 1
+    end
+
+    ffi.copy(destination, wide, length * ffi.sizeof("wchar_t"))
+    destination[length] = 0
+end
+
+function hotkey_support.tray.new_notify_data(flags)
+    local tray = hotkey_support.tray
+    local data = ffi.new("NOTIFYICONDATAW")
+    data.cbSize = ffi.sizeof(data)
+    data.hWnd = tray.hwnd
+    data.uID = tray.ICON_ID
+    data.uFlags = flags
+    return data
+end
+
+-- Adds the notification icon; also re-adds it after Explorer restarts.
+-- Returns true or nil, err.
+function hotkey_support.tray.add_icon()
+    local tray = hotkey_support.tray
+    local WIN32 = hotkey_support.WIN32
+    local data = tray.new_notify_data(bit.bor(WIN32.NIF_MESSAGE,
+        WIN32.NIF_ICON, WIN32.NIF_TIP))
+    data.uCallbackMessage = tray.CALLBACK_MESSAGE
+    data.hIcon = tray.icon
+    tray.copy_wide(data.szTip, tray.tooltip, 128)
+
+    if tray.shell32.Shell_NotifyIconW(WIN32.NIM_ADD, data) == 0 then
+        return nil, "Shell_NotifyIconW(NIM_ADD) failed (is Explorer "
+            .. "running?): " .. win_error_message()
+    end
+    tray.is_icon_added = true
+    return true
+end
+
+function hotkey_support.tray.show_balloon(title, text, is_error)
+    local tray = hotkey_support.tray
+    local WIN32 = hotkey_support.WIN32
+    local data = tray.new_notify_data(WIN32.NIF_INFO)
+    tray.copy_wide(data.szInfoTitle, title, 64)
+    tray.copy_wide(data.szInfo, text, 256)
+    data.dwInfoFlags = is_error and WIN32.NIIF_ERROR or WIN32.NIIF_INFO
+
+    if tray.shell32.Shell_NotifyIconW(WIN32.NIM_MODIFY, data) ~= 0 then
+        tray.balloon_shown_at = now_ms()
+    end
+end
+
+-- Removes a balloon that may still be on screen and waits for its fade, so
+-- the next frozen-desktop capture does not include it.
+function hotkey_support.tray.hide_recent_balloon()
+    local tray = hotkey_support.tray
+    local shown_at = tray.balloon_shown_at
+    tray.balloon_shown_at = nil
+    if not shown_at or now_ms() - shown_at > tray.BALLOON_LINGER_MS then
+        return
+    end
+
+    -- NIF_INFO with an empty szInfo removes the current balloon.
+    local data = tray.new_notify_data(hotkey_support.WIN32.NIF_INFO)
+    tray.shell32.Shell_NotifyIconW(hotkey_support.WIN32.NIM_MODIFY, data)
+    sleep_ms(tray.BALLOON_FADE_MS)
+end
+
+-- Shows the outcome of a capture as a balloon and remembers the saved
+-- file for "click to open".
+function hotkey_support.tray.notify_outcome(outcome)
+    local tray = hotkey_support.tray
+    if outcome and outcome.path then
+        tray.last_path = outcome.path
+    end
+
+    local title, text, is_error = tray.format_balloon(outcome)
+    if title then
+        tray.show_balloon(title, text, is_error)
+    end
+end
+
+-- Opens a file or folder with its default handler (Explorer for folders).
+-- Returns true or nil, err.
+function hotkey_support.tray.open_path(path)
+    local WIN32 = hotkey_support.WIN32
+    -- Explorer rejects forward slashes in folder paths.
+    local native_path = path:gsub("/", "\\")
+
+    -- ShellExecuteW reports a missing folder on a missing drive as "access
+    -- denied", so existence is checked first for a clear message.
+    local attributes = kernel32.GetFileAttributesW(utf8_to_wide(native_path))
+    if attributes == WIN32.INVALID_FILE_ATTRIBUTES then
+        return nil, string.format("cannot open %s: it does not exist",
+            native_path)
+    end
+
+    local handle = hotkey_support.tray.shell32.ShellExecuteW(nil,
+        utf8_to_wide("open"), utf8_to_wide(native_path), nil, nil,
+        WIN32.SW_SHOWNORMAL)
+    local result = tonumber(ffi.cast("intptr_t", handle))
+
+    if result >= WIN32.SHELL_EXECUTE_MIN_SUCCESS then
+        return true
+    end
+
+    local reason = hotkey_support.SHELL_EXECUTE_ERRORS[result]
+        or "unknown error"
+    return nil, string.format("cannot open %s: %s (ShellExecute error %d)",
+        native_path, reason, result)
+end
+
+-- Opens `path`, reporting a failure on stderr and as an error balloon.
+function hotkey_support.tray.open_or_notify(path)
+    local opened, open_error = hotkey_support.tray.open_path(path)
+    if not opened then
+        io.stderr:write("fshot: " .. open_error .. "\n")
+        hotkey_support.tray.show_balloon("fshot: cannot open", open_error,
+            true)
+    end
+end
+
+-- Shows Capture / Open captures folder / Quit at the cursor. The chosen
+-- item arrives as WM_COMMAND, which handle_message turns into an action.
+function hotkey_support.tray.show_menu()
+    local tray = hotkey_support.tray
+    local WIN32 = hotkey_support.WIN32
+    local menu = user32.CreatePopupMenu()
+    if menu == nil then
+        io.stderr:write("fshot: warning: cannot open the tray menu: "
+            .. win_error_message() .. "\n")
+        return
+    end
+
+    user32.AppendMenuW(menu, WIN32.MF_STRING, tray.MENU_CAPTURE,
+        utf8_to_wide("Capture region\t" .. tray.first_hotkey_name))
+    user32.AppendMenuW(menu, WIN32.MF_STRING, tray.MENU_OPEN_FOLDER,
+        utf8_to_wide("Open captures folder"))
+    user32.AppendMenuW(menu, WIN32.MF_SEPARATOR, 0, nil)
+    user32.AppendMenuW(menu, WIN32.MF_STRING, tray.MENU_QUIT,
+        utf8_to_wide("Quit fshot"))
+
+    -- The menu only closes on an outside click when its owner is in the
+    -- foreground; the trailing WM_NULL is the documented companion step.
+    local cursor = ffi.new("POINT")
+    user32.GetCursorPos(cursor)
+    user32.SetForegroundWindow(tray.hwnd)
+    user32.TrackPopupMenu(menu, WIN32.TPM_RIGHTBUTTON, cursor.x, cursor.y, 0,
+        tray.hwnd, nil)
+    user32.PostMessageW(tray.hwnd, WIN32.WM_NULL, 0, 0)
+    user32.DestroyMenu(menu)
+end
+
+-- Turns an icon callback event (WM_LBUTTONUP, ...) into an action.
+function hotkey_support.tray.handle_icon_event(event)
+    local tray = hotkey_support.tray
+    if event == WM_LBUTTONUP then
+        tray.pending_action = "capture"
+    elseif event == WM_RBUTTONUP then
+        tray.show_menu()
+    elseif event == hotkey_support.WIN32.NIN_BALLOONUSERCLICK then
+        tray.pending_action = "open_last"
+    end
+end
+
+-- Window messages for the hidden tray window. Actions are only recorded
+-- here; the hotkey loop runs them outside the Win32 callback.
+function hotkey_support.tray.handle_message(hwnd, message, wparam, lparam)
+    local tray = hotkey_support.tray
+
+    if message == tray.CALLBACK_MESSAGE then
+        tray.handle_icon_event(tonumber(lparam) % 0x10000)
+        return 0
+    end
+
+    if message == hotkey_support.WIN32.WM_COMMAND then
+        tray.pending_action = tray.MENU_ACTIONS[tonumber(wparam) % 0x10000]
+        return 0
+    end
+
+    -- Explorer broadcasts TaskbarCreated after it restarts; every icon
+    -- must be added again or it silently disappears.
+    local taskbar_created = tray.taskbar_created_message
+    if taskbar_created ~= 0 and message == taskbar_created then
+        local added, add_error = tray.add_icon()
+        if not added then
+            io.stderr:write("fshot: warning: " .. add_error .. "\n")
+        end
+        return 0
+    end
+
+    return user32.DefWindowProcW(hwnd, message, wparam, lparam)
+end
+
+-- WNDPROC for the tray window. A Lua error must not cross the Win32
+-- callback boundary, so it is reported and the message is defaulted.
+function hotkey_support.tray.dispatch_message(hwnd, message, wparam, lparam)
+    local ok, result = pcall(hotkey_support.tray.handle_message, hwnd,
+        message, wparam, lparam)
+    if ok then
+        return result
+    end
+
+    io.stderr:write("fshot: tray error: " .. tostring(result) .. "\n")
+    return user32.DefWindowProcW(hwnd, message, wparam, lparam)
+end
+
+-- Creates the hidden window that owns the icon. It is a never-shown
+-- top-level window rather than HWND_MESSAGE, because message-only windows
+-- miss the TaskbarCreated broadcast. Returns the HWND or nil, err.
+function hotkey_support.tray.create_window()
+    local tray = hotkey_support.tray
+    tray.class_name = utf8_to_wide(tray.CLASS_NAME)
+    tray.wnd_proc = ffi.cast("WNDPROC", tray.dispatch_message)
+
+    local window_class = ffi.new("WNDCLASSW")
+    window_class.lpfnWndProc = tray.wnd_proc
+    window_class.lpszClassName = tray.class_name
+    if user32.RegisterClassW(window_class) == 0 then
+        local reason = win_error_message()
+        tray.wnd_proc:free()
+        tray.wnd_proc = nil
+        return nil, "RegisterClassW failed: " .. reason
+    end
+
+    local hwnd = user32.CreateWindowExW(0, tray.class_name, tray.class_name,
+        WS_POPUP, 0, 0, 0, 0, nil, nil, nil, nil)
+    if hwnd == nil then
+        local reason = win_error_message()
+        window_procs.release_class(tray.class_name, tray.wnd_proc)
+        tray.wnd_proc = nil
+        return nil, "CreateWindowExW failed: " .. reason
+    end
+
+    tray.hwnd = hwnd
+    return hwnd
+end
+
+-- Adds the tray icon for a hotkey session. Returns true or nil, err; on
+-- failure everything already created is released.
+function hotkey_support.tray.start(registered)
+    local tray = hotkey_support.tray
+    tray.shell32 = load_first_library({ "shell32" })
+    if not tray.shell32 then
+        return nil, "shell32.dll could not be loaded"
+    end
+    tray.first_hotkey_name = registered[1].name
+    tray.tooltip = tray.format_tooltip(registered)
+
+    local icon, icon_error = tray.create_icon()
+    if not icon then
+        return nil, icon_error
+    end
+    tray.icon = icon
+
+    local hwnd, window_error = tray.create_window()
+    if not hwnd then
+        tray.stop()
+        return nil, window_error
+    end
+
+    tray.taskbar_created_message = user32.RegisterWindowMessageW(
+        utf8_to_wide("TaskbarCreated"))
+    local added, add_error = tray.add_icon()
+    if not added then
+        tray.stop()
+        return nil, add_error
+    end
+    return true
+end
+
+-- Removes the icon and releases the window, class, callback, and HICON.
+-- Safe to call when start failed part-way or never ran.
+function hotkey_support.tray.stop()
+    local tray = hotkey_support.tray
+    if tray.is_icon_added then
+        local data = tray.new_notify_data(0)
+        tray.shell32.Shell_NotifyIconW(hotkey_support.WIN32.NIM_DELETE, data)
+        tray.is_icon_added = false
+    end
+
+    if tray.hwnd then
+        user32.DestroyWindow(tray.hwnd)
+        tray.hwnd = nil
+    end
+    if tray.wnd_proc then
+        window_procs.release_class(tray.class_name, tray.wnd_proc)
+        tray.wnd_proc = nil
+    end
+    if tray.icon then
+        user32.DestroyIcon(tray.icon)
+        tray.icon = nil
+    end
+end
+
+function hotkey_support.tray.take_pending_action()
+    local action = hotkey_support.tray.pending_action
+    hotkey_support.tray.pending_action = nil
+    return action
 end
 
 --------------------------------------------------------------------------------
@@ -6457,13 +7109,99 @@ function hotkey_support.write_registration_failures(registered, failures)
     end
 end
 
--- Runs the region selector (plus save/copy/exec) for every hotkey press
--- until the process is stopped. A cancelled or failed capture is reported
--- and the loop keeps listening. Returns the process exit code.
+-- Runs one capture: clears a lingering balloon so it is not frozen into
+-- the shot, then saves/copies/execs and shows the outcome in the tray.
+function hotkey_support.capture_once(options, report)
+    local tray = hotkey_support.tray
+    local is_tray_running = tray.hwnd ~= nil
+    if is_tray_running then
+        tray.hide_recent_balloon()
+    end
+
+    local _, outcome = capture_delivery.capture_and_deliver(options, report)
+    -- Redirected stdout is fully buffered; flush so each summary reaches a
+    -- log now, not when the loop is killed (and lost).
+    io.stdout:flush()
+
+    if is_tray_running then
+        tray.notify_outcome(outcome)
+    end
+end
+
+-- Runs one hotkey or tray action. Returns false when the loop should stop.
+function hotkey_support.run_action(action, options, report)
+    local tray = hotkey_support.tray
+    if action == "quit" then
+        return false
+    end
+
+    if action == "capture" then
+        hotkey_support.capture_once(options, report)
+    elseif action == "open_folder" then
+        tray.open_or_notify(tray.find_captures_folder(options, tray.last_path))
+    elseif action == "open_last" and tray.last_path then
+        tray.open_or_notify(tray.last_path)
+    end
+    return true
+end
+
+-- Pumps messages until Quit or WM_QUIT. Hotkeys arrive as thread messages
+-- (hwnd NULL); tray clicks are dispatched to the tray window, which records
+-- an action that runs here, outside the Win32 callback. While the selector
+-- or editor runs its own loop, presses are dropped there, so a second press
+-- cannot start a nested selection. Returns the process exit code.
+function hotkey_support.pump_messages(options, report)
+    local message = ffi.new("MSG")
+    while true do
+        local result = user32.GetMessageW(message, nil, 0, 0)
+        if result == 0 then
+            return 0
+        end
+        if result == -1 then
+            io.stderr:write("fshot: hotkey message loop failed: "
+                .. win_error_message() .. "\n")
+            return 1
+        end
+
+        local action
+        if message.message == hotkey_support.WIN32.WM_HOTKEY then
+            action = "capture"
+        else
+            user32.TranslateMessage(message)
+            user32.DispatchMessageW(message)
+            action = hotkey_support.tray.take_pending_action()
+        end
+
+        -- Tray clicks made during a capture are queued as the next action.
+        while action do
+            if not hotkey_support.run_action(action, options, report) then
+                return 0
+            end
+            action = hotkey_support.tray.take_pending_action()
+        end
+    end
+end
+
+function hotkey_support.start_tray(registered)
+    local started, tray_error = hotkey_support.tray.start(registered)
+    if started then
+        io.stderr:write("fshot: tray icon added; right-click it for "
+            .. "Capture, Open captures folder, or Quit\n")
+        return
+    end
+    io.stderr:write("fshot: warning: tray icon unavailable: "
+        .. tostring(tray_error) .. "; the hotkey still works\n")
+end
+
+-- Runs the region selector (plus save/copy/exec) for every hotkey press or
+-- tray click until Quit. A cancelled or failed capture is reported and the
+-- loop keeps listening. Returns the process exit code.
 --
 -- Ctrl+C ends the process through the console's default handler; Windows
--- releases the hotkeys when the registering thread exits. A Lua console
--- handler is not used because it would run on another OS thread.
+-- releases the hotkeys when the thread exits, but the tray icon lingers
+-- until the pointer passes over it. A Lua console handler is not used
+-- because it would run on another OS thread; Quit in the tray menu exits
+-- cleanly instead.
 function hotkey_support.run_loop(options, report)
     local registered, failures = hotkey_support.register_all(options.hotkeys)
     hotkey_support.write_registration_failures(registered, failures)
@@ -6472,31 +7210,13 @@ function hotkey_support.run_loop(options, report)
     end
     hotkey_support.write_banner(registered)
 
-    -- WM_HOTKEY is a thread message (hwnd NULL). While the selector or
-    -- editor runs its own loop, presses arrive there and DispatchMessageW
-    -- drops them, so a second press cannot start a nested selection.
-    local exit_code = 0
-    local message = ffi.new("MSG")
-    while true do
-        local result = user32.GetMessageW(message, nil, 0, 0)
-        if result == 0 then
-            break
-        end
-        if result == -1 then
-            io.stderr:write("fshot: hotkey message loop failed: "
-                .. win_error_message() .. "\n")
-            exit_code = 1
-            break
-        end
-
-        if message.message == hotkey_support.WIN32.WM_HOTKEY then
-            capture_delivery.capture_and_deliver(options, report)
-            -- Redirected stdout is fully buffered; flush so each summary
-            -- reaches a log now, not when the loop is killed (and lost).
-            io.stdout:flush()
-        end
+    if not options.no_tray then
+        hotkey_support.start_tray(registered)
     end
 
+    local exit_code = hotkey_support.pump_messages(options, report)
+
+    hotkey_support.tray.stop()
     hotkey_support.unregister_all(registered)
     return exit_code
 end
@@ -7248,6 +7968,146 @@ local function run_tests()
             check("--hotkey explains it is Windows-only",
                 off_windows == nil and has_text(off_windows_error, "Windows"),
                 tostring(off_windows_error))
+        end
+    end
+
+    -- Tray icon text, folder lookup, and glyph. Scoped like the hotkey tests.
+    do
+        local tray = hotkey_support.tray
+
+        local title, text, is_error = tray.format_balloon({
+            path = "C:\\shots\\shot-1.png",
+            width = 353,
+            height = 265,
+            copied = true,
+        })
+        check("balloon names the saved file and what was copied",
+            title == "fshot: saved shot-1.png"
+                and text == "353x265 - copied to clipboard - click to open"
+                and is_error == false,
+            tostring(title) .. " | " .. tostring(text))
+
+        title, text = tray.format_balloon({
+            path = "C:/shots/shot-2.png",
+            width = 10,
+            height = 20,
+            path_copied = true,
+        })
+        check("balloon reports a copied path",
+            title == "fshot: saved shot-2.png"
+                and text == "10x20 - path copied - click to open",
+            tostring(text))
+
+        title, text = tray.format_balloon({
+            width = 10,
+            height = 20,
+            copied = true,
+        })
+        check("balloon reports a clipboard-only capture",
+            title == "fshot: copied to clipboard" and text == "10x20")
+
+        title, text, is_error = tray.format_balloon({
+            error = "cannot create \"Q:\\x\": not found\n"
+                .. "fshot: set a writable directory with --out",
+        })
+        check("error balloon keeps only the first line of the reason",
+            title == "fshot: capture failed"
+                and text == "cannot create \"Q:\\x\": not found"
+                and is_error == true,
+            tostring(text))
+
+        title = tray.format_balloon({
+            path = "C:/shots/a.png",
+            error = "--exec \"x\" failed with status 3",
+        })
+        check("balloon says the image was saved when only --exec failed",
+            title == "fshot: saved, but a step failed", tostring(title))
+
+        check("cancelled captures show no balloon",
+            tray.format_balloon({
+                error = "selection cancelled",
+                cancelled = true,
+            }) == nil
+                and tray.format_balloon(nil) == nil)
+
+        check("cancel messages are recognized as cancellations",
+            capture_delivery.CANCEL_MESSAGES["selection cancelled"]
+                and capture_delivery.CANCEL_MESSAGES["edit cancelled"]
+                and not capture_delivery.CANCEL_MESSAGES["Win32 error 5"])
+
+        local tooltip = tray.format_tooltip({
+            { name = "Ctrl+Alt+A" },
+            { name = "F13" },
+        })
+        check("tooltip lists every hotkey",
+            tooltip == "fshot - Ctrl+Alt+A or F13 to capture", tooltip)
+
+        local folder_cases = {
+            {
+                options = { output_dir = "C:/shots" },
+                expected = "C:/shots",
+            },
+            {
+                options = { output = "D:\\out\\", output_dir = "C:/shots" },
+                expected = "D:\\out",
+            },
+            {
+                options = { output = "D:/out/a.png", output_dir = "C:/x" },
+                expected = "D:/out",
+            },
+            {
+                options = { output = "a.png", output_dir = "C:/x" },
+                expected = ".",
+            },
+            {
+                options = { output_dir = "C:/x" },
+                last_path = "E:\\last\\shot.png",
+                expected = "E:\\last",
+            },
+        }
+        for index, case in ipairs(folder_cases) do
+            local folder = tray.find_captures_folder(case.options,
+                case.last_path)
+            check(string.format("captures folder case %d is %s", index,
+                case.expected), folder == case.expected, tostring(folder))
+        end
+
+        check("icon glyph: lens center, ring, body, and transparent corner",
+            tray.find_icon_color(8, 9) == tray.LENS_CENTER_COLOR
+                and tray.find_icon_color(8, 6) == tray.LENS_RING_COLOR
+                and tray.find_icon_color(2, 6) == tray.BODY_COLOR
+                and tray.find_icon_color(0.5, 0.5) == nil)
+
+        local icon_pixels = ffi.new("uint8_t[?]", 32 * 32 * 4)
+        tray.fill_icon_pixels(icon_pixels, 32)
+        local corner_alpha = icon_pixels[3]
+        local center_offset = (18 * 32 + 16) * 4
+        check("icon pixels: transparent corner, opaque lens at 32 px",
+            corner_alpha == 0 and icon_pixels[center_offset + 3] == 255)
+
+        if IS_WINDOWS then
+            local field = ffi.new("wchar_t[8]")
+            tray.copy_wide(field, "abcdefghij", 8)
+            check("copy_wide truncates and terminates a fixed field",
+                field[6] == string.byte("g") and field[7] == 0)
+
+            -- U+1F600 is a surrogate pair; cutting after its first half
+            -- would leave an unpaired surrogate, so it is dropped.
+            local emoji_field = ffi.new("wchar_t[4]")
+            tray.copy_wide(emoji_field, "ab\240\159\152\128", 4)
+            check("copy_wide never splits a surrogate pair",
+                emoji_field[2] == 0, string.format("unit 2 = 0x%X",
+                    tonumber(emoji_field[2])))
+
+            local no_tray = parse_options({ "--hotkey", "--no-tray" }, {})
+            check("--no-tray turns the tray off for --hotkey",
+                no_tray ~= nil and no_tray.no_tray == true)
+
+            local stray, stray_error = parse_options({ "--no-tray" }, {})
+            check("--no-tray without --hotkey is a usage error",
+                stray == nil and tostring(stray_error):find(
+                    "only applies to --hotkey", 1, true) ~= nil,
+                tostring(stray_error))
         end
     end
 
