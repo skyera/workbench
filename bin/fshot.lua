@@ -7,6 +7,8 @@
     - Region capture in physical pixels (--region X,Y,W,H).
     - Interactive capture (--select) over a frozen, dimmed desktop: drag a region or
       click the highlighted window under the cursor; Esc or right-click cancels.
+    - Global hotkey (--hotkey, default Ctrl+Alt+A) that opens the selector from
+      any app, including over RDP from a Mac (Control+Option+A).
     - Annotation editor (--edit) with rectangle, ellipse, arrow, text, highlight,
       pixelating redaction, crop, and move tools, palette, line width, undo/redo,
       and save/copy actions. Move selects a shape to drag, resize, delete, or
@@ -29,6 +31,7 @@
   Usage:
     fshot [--full | --region X,Y,W,H | --window TEXT | --active-window | --select]
           [options]
+    fshot --hotkey [COMBO] [options]
     fshot --list-windows
     fshot --test
 
@@ -39,6 +42,8 @@
                          process name (Windows only).
     --active-window, -a  Capture the foreground window (Windows only).
     --list-windows       Print visible top-level windows and exit (Windows only).
+    --hotkey [COMBO]     Keep running and open the selector whenever COMBO is
+                         pressed (default ctrl+alt+a; Windows only).
     --delay MS           Wait MS milliseconds before capturing (to open menus).
     --out PATH           Output file (default: shot-YYYYmmdd-HHMMSS.png inside the
                          configured directory); a path ending in a separator writes
@@ -272,6 +277,8 @@ if IS_WINDOWS then
 
         ATOM RegisterClassW(const WNDCLASSW* lpWndClass);
         BOOL UnregisterClassW(const wchar_t* lpClassName, HINSTANCE hInstance);
+        BOOL RegisterHotKey(HWND hWnd, int id, UINT fsModifiers, UINT vk);
+        BOOL UnregisterHotKey(HWND hWnd, int id);
         HWND CreateWindowExW(DWORD dwExStyle, const wchar_t* lpClassName,
                              const wchar_t* lpWindowName, DWORD dwStyle, int X, int Y,
                              int nWidth, int nHeight, HWND hWndParent, HMENU hMenu,
@@ -466,6 +473,23 @@ local VK_ADD = 0x6B
 local VK_SUBTRACT = 0x6D
 local VK_M = 0x4D
 
+-- Global hotkey support (--hotkey). Its functions are added in the Hotkey
+-- Parsing and Global Hotkey Mode sections; everything lives in this one
+-- table because the main chunk is at Lua's 200-local limit. MOD_NOREPEAT
+-- stops a held combo from queueing a burst of WM_HOTKEY messages.
+local hotkey_support = {}
+hotkey_support.WIN32 = {
+    WM_HOTKEY = 0x0312,
+    VK_SNAPSHOT = 0x2C,
+    VK_F1 = 0x70,
+    MOD_ALT = 0x0001,
+    MOD_CONTROL = 0x0002,
+    MOD_SHIFT = 0x0004,
+    MOD_WIN = 0x0008,
+    MOD_NOREPEAT = 0x4000,
+    ERROR_HOTKEY_ALREADY_REGISTERED = 1409,
+}
+
 local DT_LEFT = 0x00000000
 local DT_CENTER = 0x00000001
 local DT_VCENTER = 0x00000004
@@ -488,6 +512,7 @@ local PNG_FILTER_PAETH = 4
 local USAGE = [[
 Usage:
   fshot [--full | --region X,Y,W,H | --window TEXT | --active-window | --select] [options]
+  fshot --hotkey [COMBO] [options]
   fshot --list-windows
   fshot --test
 
@@ -499,6 +524,15 @@ Capture:
   --select, -s         Drag a region, or click the highlighted window (Windows only).
   --list-windows       List visible top-level windows (Windows only).
   --delay MS           Wait before capturing, so menus can be opened.
+
+Hotkey (Windows only):
+  --hotkey [COMBO]     Keep running and open the region selector whenever
+                       COMBO is pressed in any app; each capture honors
+                       --out, --clip, --edit, and --exec like --select. COMBO is
+                       modifiers (ctrl, alt/option, shift, win) plus A-Z,
+                       0-9, F1-F24, or PrintScreen; separate several combos
+                       with commas. Default: ctrl+alt+a, typed on a Mac over
+                       RDP as Control+Option+A. Ctrl+C stops listening.
 
 Output:
   --out PATH           Output file, or a directory ending in / or \.
@@ -518,6 +552,7 @@ Configuration:
   ~/.config/fshot/config.lua may return a table with:
     output_dir  default directory for new captures
     filename    os.date format for the file stem (no path separators)
+    hotkey      combo used by --hotkey without an argument
   FSHOT_DIR overrides output_dir. Without any configuration, captures are
   written to ~/Pictures/shots (created on demand); use --out . to save into
   the current directory.
@@ -550,6 +585,8 @@ Examples:
   fshot --active-window --clip-path
   fshot --select --clip
   fshot --select --edit
+  fshot --hotkey --clip
+  fshot --hotkey ctrl+shift+printscreen,ctrl+alt+a
   fshot --window firefox --stdout > shot.png
   fshot --select --exec 'frsync %FSHOT_FILE%'
   fshot --delay 1500 --window "Save As"
@@ -5233,6 +5270,186 @@ function copy_saved_path(path, mode)
 end
 
 --------------------------------------------------------------------------------
+-- Hotkey Parsing
+--------------------------------------------------------------------------------
+
+-- Ctrl+Alt+A is typed the same way on a PC keyboard and on a Mac keyboard
+-- over RDP (Control+Option+A), which has no PrintScreen key; Command is
+-- avoided because RDP clients map it to Win or Ctrl depending on settings.
+hotkey_support.DEFAULT = "ctrl+alt+a"
+hotkey_support.KEY_HELP = "use A-Z, 0-9, F1-F24, or PrintScreen"
+
+-- Modifier names accepted in combos; "option" is the Mac name for Alt.
+hotkey_support.MODIFIER_FLAGS = {
+    ctrl = hotkey_support.WIN32.MOD_CONTROL,
+    control = hotkey_support.WIN32.MOD_CONTROL,
+    alt = hotkey_support.WIN32.MOD_ALT,
+    option = hotkey_support.WIN32.MOD_ALT,
+    shift = hotkey_support.WIN32.MOD_SHIFT,
+    win = hotkey_support.WIN32.MOD_WIN,
+}
+
+-- Display order for canonical names, following the Windows convention
+-- ("Win+Shift+S", "Ctrl+Alt+A").
+hotkey_support.MODIFIER_LABELS = {
+    {
+        flag = hotkey_support.WIN32.MOD_WIN,
+        label = "Win",
+    },
+    {
+        flag = hotkey_support.WIN32.MOD_CONTROL,
+        label = "Ctrl",
+    },
+    {
+        flag = hotkey_support.WIN32.MOD_ALT,
+        label = "Alt",
+    },
+    {
+        flag = hotkey_support.WIN32.MOD_SHIFT,
+        label = "Shift",
+    },
+}
+
+-- Returns the virtual-key code and display label for a lower-case key name,
+-- or nil when the name is not a supported key.
+function hotkey_support.find_key(name)
+    local WIN32 = hotkey_support.WIN32
+
+    if name:match("^%a$") then
+        return string.byte(name:upper()), name:upper()
+    end
+
+    if name:match("^%d$") then
+        return string.byte(name), name
+    end
+
+    local function_number = tonumber(name:match("^f(%d%d?)$"))
+    if function_number and function_number >= 1 and function_number <= 24 then
+        return WIN32.VK_F1 + function_number - 1, "F" .. function_number
+    end
+
+    if name == "printscreen" or name == "prtsc" or name == "print" then
+        return WIN32.VK_SNAPSHOT, "PrintScreen"
+    end
+
+    return nil
+end
+
+-- A global hotkey swallows its key in every app, so a bare key is allowed
+-- only where nothing types it: PrintScreen and F13-F24.
+function hotkey_support.is_bare_key_allowed(virtual_key)
+    local WIN32 = hotkey_support.WIN32
+    if virtual_key == WIN32.VK_SNAPSHOT then
+        return true
+    end
+
+    local vk_f13 = WIN32.VK_F1 + 12
+    local vk_f24 = WIN32.VK_F1 + 23
+    return virtual_key >= vk_f13 and virtual_key <= vk_f24
+end
+
+-- Builds the canonical display name, e.g. modifiers Ctrl|Alt + "A".
+function hotkey_support.format_name(modifiers, key_label)
+    local parts = {}
+    for _, modifier in ipairs(hotkey_support.MODIFIER_LABELS) do
+        if bit.band(modifiers, modifier.flag) ~= 0 then
+            parts[#parts + 1] = modifier.label
+        end
+    end
+
+    parts[#parts + 1] = key_label
+    return table.concat(parts, "+")
+end
+
+-- Spells a combo as typed on a Mac keyboard over RDP, where Control and
+-- Option arrive in Windows as Ctrl and Alt. Returns nil for combos a Mac
+-- cannot type reliably (Win maps to Command only in some client settings).
+function hotkey_support.format_mac_name(name)
+    if name:find("Win", 1, true) or name:find("PrintScreen", 1, true) then
+        return nil
+    end
+
+    local mac_name = name:gsub("Ctrl", "Control"):gsub("Alt", "Option")
+    return mac_name
+end
+
+-- Parses one combo such as "ctrl+alt+a" (case-insensitive, any order).
+-- Returns { name, modifiers, virtual_key } or nil, err.
+function hotkey_support.parse(text)
+    local modifiers = 0
+    local virtual_key = nil
+    local key_label = nil
+
+    for part in (text .. "+"):gmatch("(.-)%+") do
+        local name = part:lower():gsub("^%s+", ""):gsub("%s+$", "")
+        local modifier_flag = hotkey_support.MODIFIER_FLAGS[name]
+
+        if name == "" then
+            return nil, string.format("invalid hotkey %q: empty key name", text)
+        elseif modifier_flag then
+            modifiers = bit.bor(modifiers, modifier_flag)
+        elseif virtual_key then
+            return nil, string.format(
+                "invalid hotkey %q: more than one key (%s and %s)",
+                text, key_label, name)
+        else
+            virtual_key, key_label = hotkey_support.find_key(name)
+            if not virtual_key then
+                return nil, string.format(
+                    "invalid hotkey %q: unknown key %q (%s)",
+                    text, name, hotkey_support.KEY_HELP)
+            end
+        end
+    end
+
+    if not virtual_key then
+        return nil, string.format(
+            "invalid hotkey %q: no key after the modifiers (%s)",
+            text, hotkey_support.KEY_HELP)
+    end
+
+    local is_bare = (modifiers == 0)
+    if is_bare and not hotkey_support.is_bare_key_allowed(virtual_key) then
+        return nil, string.format(
+            "invalid hotkey %q: a bare %s would stop it typing in every app; "
+            .. "add ctrl, alt, shift, or win", text, key_label)
+    end
+
+    return {
+        name = hotkey_support.format_name(modifiers, key_label),
+        modifiers = modifiers,
+        virtual_key = virtual_key,
+    }
+end
+
+-- Parses a comma-separated list of combos, e.g. "ctrl+alt+a,f13".
+-- Returns an array of parsed hotkeys or nil, err.
+function hotkey_support.parse_list(text)
+    if type(text) ~= "string" or text:match("^%s*$") then
+        return nil, "hotkey list is empty; expected a combo such as ctrl+alt+a"
+    end
+
+    local hotkeys = {}
+    local seen_names = {}
+    for entry in (text .. ","):gmatch("(.-),") do
+        local hotkey, hotkey_error = hotkey_support.parse(entry)
+        if not hotkey then
+            return nil, hotkey_error
+        end
+
+        if seen_names[hotkey.name] then
+            return nil, string.format("hotkey %s is listed twice in %q",
+                hotkey.name, text)
+        end
+
+        seen_names[hotkey.name] = true
+        hotkeys[#hotkeys + 1] = hotkey
+    end
+
+    return hotkeys
+end
+
+--------------------------------------------------------------------------------
 -- Command-Line Handling
 --------------------------------------------------------------------------------
 
@@ -5242,6 +5459,7 @@ local DEFAULT_OUTPUT_DIRECTORY = join_path(home_directory(), "Pictures/shots")
 local CONFIG_KEYS = {
     output_dir = true,
     filename = true,
+    hotkey = true,
 }
 
 local function config_file_path()
@@ -5256,7 +5474,8 @@ local function validate_config(config, path)
     for key in pairs(config) do
         if not CONFIG_KEYS[key] then
             return nil, string.format(
-                "invalid config %q: unknown key %q (valid keys: output_dir, filename)",
+                "invalid config %q: unknown key %q "
+                .. "(valid keys: output_dir, filename, hotkey)",
                 path, tostring(key))
         end
     end
@@ -5284,6 +5503,14 @@ local function validate_config(config, path)
             return nil, string.format(
                 "invalid config %q: filename %q is not a valid os.date format (%s)",
                 path, config.filename, tostring(render_error))
+        end
+    end
+
+    if config.hotkey ~= nil then
+        local hotkeys, hotkey_error = hotkey_support.parse_list(config.hotkey)
+        if not hotkeys then
+            return nil, string.format("invalid config %q: %s",
+                path, hotkey_error)
         end
     end
 
@@ -5426,6 +5653,37 @@ local function parse_region(text)
     return { x = values[1], y = values[2], width = width, height = height }
 end
 
+hotkey_support.SINGLE_CAPTURE_TARGET_FLAGS = {
+    region = "--region",
+    window = "--window",
+    active = "--active-window",
+}
+
+-- Hotkey mode reruns the region selector on every press, so it rejects
+-- other targets and outputs that only make sense for one capture.
+-- Returns true or nil, err.
+function hotkey_support.validate_options(options)
+    if not IS_WINDOWS then
+        return nil, "--hotkey is only implemented on Windows; on Linux bind "
+            .. "'fshot --select' to a key in your window manager instead"
+    end
+
+    local target_flags = hotkey_support.SINGLE_CAPTURE_TARGET_FLAGS
+    local target_flag = target_flags[options.target]
+    if target_flag then
+        return nil, string.format(
+            "cannot combine --hotkey with %s: the hotkey always opens the "
+            .. "region selector", target_flag)
+    end
+
+    if options.stdout then
+        return nil, "cannot combine --hotkey with --stdout: each press would "
+            .. "append another PNG to one stream"
+    end
+
+    return true
+end
+
 local function parse_options(arguments, config)
     config = config or {}
 
@@ -5451,6 +5709,7 @@ local function parse_options(arguments, config)
         editor_color = EDITOR_PALETTE[1].colorref,
         editor_width = EDITOR_WIDTHS[2],
         list_windows = false,
+        hotkeys = nil,
         test = false,
         help = false,
     }
@@ -5569,6 +5828,21 @@ local function parse_options(arguments, config)
             options.compress = false
         elseif argument == "--list-windows" then
             options.list_windows = true
+        elseif argument == "--hotkey" then
+            -- The combo is optional, like --clip-path's mode: a following
+            -- option or the end of the line means "use the configured key".
+            local combo_text = arguments[index + 1]
+            if combo_text == nil or combo_text:sub(1, 1) == "-" then
+                combo_text = config.hotkey or hotkey_support.DEFAULT
+            else
+                index = index + 1
+            end
+
+            local hotkeys, hotkey_error = hotkey_support.parse_list(combo_text)
+            if not hotkeys then
+                return nil, "--hotkey: " .. hotkey_error
+            end
+            options.hotkeys = hotkeys
         else
             return nil, string.format("unknown option %q (see --help)", argument)
         end
@@ -5632,6 +5906,14 @@ local function parse_options(arguments, config)
         and not options.test and not options.help and not options.list_windows then
         return nil, "--no-file requires --clip or --stdout (or --edit without "
             .. "--no-clip), otherwise the capture would be discarded"
+    end
+
+    if options.hotkeys then
+        local hotkey_ok, hotkey_error = hotkey_support.validate_options(options)
+        if not hotkey_ok then
+            return nil, hotkey_error
+        end
+        options.target = "select"
     end
 
     return options
@@ -5799,6 +6081,424 @@ local function json_summary(image, path, size, compressed, elapsed_ms, clipboard
         string.format('"clip_path":%s', path_copied and "true" or "false"),
     }
     return "{" .. table.concat(fields, ",") .. "}"
+end
+
+--------------------------------------------------------------------------------
+-- Capture Delivery
+--------------------------------------------------------------------------------
+
+local capture_delivery = {}
+
+function capture_delivery.capture_active_window()
+    local window, window_error = platform_active_window()
+    if not window then
+        return nil, window_error
+    end
+
+    return platform_capture_window(window)
+end
+
+-- Captures the best window matching `query`, warning when several match.
+function capture_delivery.capture_matching_window(query)
+    local window, window_error, match_count = resolve_window(query)
+    if not window then
+        return nil, window_error
+    end
+
+    if match_count > 1 then
+        io.stderr:write(string.format(
+            "fshot: %d windows matched %q; capturing %q (%s)\n",
+            match_count, query, window.title, window.process or "?"))
+    end
+
+    return platform_capture_window(window)
+end
+
+function capture_delivery.capture_full_screen()
+    local bounds, bounds_error = platform_screen_bounds()
+    if not bounds then
+        return nil, bounds_error
+    end
+
+    return capture_region(bounds.x, bounds.y, bounds.width, bounds.height)
+end
+
+-- Captures options.target. Returns image, nil, started_at (the now_ms()
+-- timestamp the elapsed summary is measured from) or nil, err.
+function capture_delivery.capture_target_image(options)
+    if options.target == "select" then
+        local image, select_error = platform_select_region()
+        -- Dragging is user time, not capture latency; time the work after
+        -- release.
+        return image, select_error, now_ms()
+    end
+
+    local started_at = now_ms()
+    local image, capture_error
+
+    if options.target == "active" then
+        image, capture_error = capture_delivery.capture_active_window()
+    elseif options.target == "window" then
+        image, capture_error = capture_delivery.capture_matching_window(
+            options.window_query)
+    elseif options.target == "region" then
+        local region = options.region
+        image, capture_error = capture_region(region.x, region.y,
+            region.width, region.height)
+    else
+        image, capture_error = capture_delivery.capture_full_screen()
+    end
+
+    return image, capture_error, started_at
+end
+
+-- Prints the one-line (or JSON) summary of a finished capture. `delivery`
+-- holds image, path, bytes, compressed, elapsed_ms, copied (image on the
+-- clipboard), path_copied, and stdout.
+function capture_delivery.report_delivery(options, report, delivery)
+    if options.json then
+        print(json_summary(delivery.image, delivery.path, delivery.bytes,
+            delivery.compressed, delivery.elapsed_ms, delivery.copied,
+            delivery.path_copied))
+        return
+    end
+
+    local compression = delivery.compressed and "zlib" or "stored"
+    local summary = string.format("%dx%d  %s  %s  %d ms",
+        delivery.image.width, delivery.image.height,
+        format_bytes(delivery.bytes), compression, delivery.elapsed_ms)
+    local path = delivery.path
+
+    if delivery.stdout then
+        report(string.format("PNG written to stdout  %s", summary))
+    elseif path and delivery.path_copied then
+        local copied_kind = (options.clip_path == "md") and "markdown" or "path"
+        report(string.format("%s  %s  (%s copied)", path, summary, copied_kind))
+    elseif path and delivery.copied then
+        report(string.format("%s  %s  (also copied to clipboard)",
+            path, summary))
+    elseif path then
+        report(string.format("%s  %s", path, summary))
+    else
+        report(string.format("copied to clipboard  %s", summary))
+    end
+end
+
+function capture_delivery.report_exec_failure(options, exec_status, path)
+    io.stderr:write(string.format(
+        "fshot: --exec %q failed with status %s; the image is at %s\n",
+        options.exec, tostring(exec_status), tostring(path)))
+end
+
+-- Opens the annotation editor on `image`; the editor itself saves and
+-- copies on accept. Returns the process exit code.
+function capture_delivery.deliver_edited_image(image, options, report)
+    local result, edit_error = win_edit_image(image, options)
+    if not result then
+        io.stderr:write("fshot: " .. tostring(edit_error) .. "\n")
+        return 1
+    end
+
+    local exec_ok = true
+    local exec_status = nil
+    if options.exec then
+        exec_ok, exec_status = run_exec_hook(options.exec, result.path)
+    end
+
+    capture_delivery.report_delivery(options, report, {
+        image = {
+            width = result.width or image.width,
+            height = result.height or image.height,
+            x = image.x,
+            y = image.y,
+            source = image.source,
+        },
+        path = result.path,
+        bytes = result.bytes,
+        compressed = result.compressed,
+        elapsed_ms = result.elapsed_ms,
+        copied = result.copied,
+        path_copied = result.path_copied,
+        stdout = result.stdout,
+    })
+
+    if not exec_ok then
+        capture_delivery.report_exec_failure(options, exec_status, result.path)
+        return 1
+    end
+    return 0
+end
+
+-- Streams the PNG to stdout or writes it to the resolved output path.
+-- Returns true plus the saved path (nil when no file is written), or
+-- nil, err. A path error carries a second "fshot:" guidance line.
+function capture_delivery.store_encoded_png(png, png_size, options)
+    if options.stdout then
+        local written, write_error = write_stdout_binary(png, png_size)
+        if not written then
+            return nil, write_error
+        end
+        return true, nil
+    end
+
+    if not options.write_file then
+        return true, nil
+    end
+
+    local output_path, path_error = resolve_output_path(options.output, options)
+    if not output_path then
+        return nil, path_error
+            .. "\nfshot: set a writable directory with --out, FSHOT_DIR, "
+            .. "or ~/.config/fshot/config.lua"
+    end
+
+    local write_ok, write_error = write_binary_file(output_path, png, png_size)
+    if not write_ok then
+        return nil, write_error
+    end
+    return true, output_path
+end
+
+-- Copies the image (--clip) and/or the saved path (--clip-path). `capture`
+-- holds image, png, png_size, and path. Returns { image, path } flags for
+-- what was copied, or nil, err.
+function capture_delivery.copy_capture_to_clipboard(capture, options)
+    local copied = {
+        image = false,
+        path = false,
+    }
+
+    if options.clipboard then
+        local image_copied, clipboard_error, clipboard_warnings =
+            platform_copy_clipboard(capture.image, capture.png,
+                capture.png_size)
+        if not image_copied then
+            return nil, tostring(clipboard_error)
+        end
+
+        copied.image = true
+        for _, warning in ipairs(clipboard_warnings or {}) do
+            io.stderr:write("fshot: warning: " .. warning .. "\n")
+        end
+    end
+
+    if options.clip_path then
+        local path_copied, path_copy_error = copy_saved_path(capture.path,
+            options.clip_path)
+        if not path_copied then
+            return nil, tostring(path_copy_error)
+        end
+        copied.path = true
+    end
+
+    return copied
+end
+
+-- Encodes `image`, then writes, copies, runs --exec, and reports it.
+-- Returns the process exit code.
+function capture_delivery.deliver_encoded_image(image, options, report,
+                                                started_at)
+    local png, png_size_or_error, compressed = encode_png(image,
+        options.compress)
+    if not png then
+        io.stderr:write("fshot: PNG encoding failed: "
+            .. tostring(png_size_or_error) .. "\n")
+        return 1
+    end
+    local png_size = png_size_or_error
+
+    local stored, path_or_error = capture_delivery.store_encoded_png(png,
+        png_size, options)
+    if not stored then
+        io.stderr:write("fshot: " .. path_or_error .. "\n")
+        return 1
+    end
+    local output_path = path_or_error
+
+    local copied, copy_error = capture_delivery.copy_capture_to_clipboard({
+        image = image,
+        png = png,
+        png_size = png_size,
+        path = output_path,
+    }, options)
+    if not copied then
+        io.stderr:write("fshot: " .. copy_error .. "\n")
+        if output_path then
+            io.stderr:write(string.format(
+                "fshot: the image was still written to %s\n", output_path))
+        end
+        return 1
+    end
+
+    local exec_ok = true
+    local exec_status = nil
+    if options.exec then
+        exec_ok, exec_status = run_exec_hook(options.exec, output_path)
+    end
+
+    capture_delivery.report_delivery(options, report, {
+        image = image,
+        path = output_path,
+        bytes = png_size,
+        compressed = compressed,
+        elapsed_ms = now_ms() - started_at,
+        copied = copied.image,
+        path_copied = copied.path,
+        stdout = options.stdout,
+    })
+
+    if not exec_ok then
+        capture_delivery.report_exec_failure(options, exec_status, output_path)
+        return 1
+    end
+    return 0
+end
+
+-- Waits for --delay, captures the requested target, then saves, copies, and
+-- reports it. Returns the process exit code.
+function capture_delivery.capture_and_deliver(options, report)
+    if options.delay_ms > 0 then
+        io.stderr:write(string.format("fshot: capturing in %d ms...\n",
+            options.delay_ms))
+        sleep_ms(options.delay_ms)
+    end
+
+    local image, capture_error, started_at =
+        capture_delivery.capture_target_image(options)
+    if not image then
+        io.stderr:write("fshot: " .. capture_error .. "\n")
+        return 1
+    end
+
+    for _, warning in ipairs(image.warnings or {}) do
+        io.stderr:write("fshot: warning: " .. warning .. "\n")
+    end
+
+    if options.edit then
+        return capture_delivery.deliver_edited_image(image, options, report)
+    end
+    return capture_delivery.deliver_encoded_image(image, options, report,
+        started_at)
+end
+
+--------------------------------------------------------------------------------
+-- Global Hotkey Mode
+--------------------------------------------------------------------------------
+
+function hotkey_support.describe_registration_error(code)
+    if code == hotkey_support.WIN32.ERROR_HOTKEY_ALREADY_REGISTERED then
+        return "already registered by another app (or another fshot --hotkey)"
+    end
+    return win_error_message(code)
+end
+
+-- Registers each hotkey for this thread, using its list position as the id.
+-- Returns the registered hotkeys and "Name: reason" strings for failures.
+function hotkey_support.register_all(hotkeys)
+    local registered = {}
+    local failures = {}
+
+    for index, hotkey in ipairs(hotkeys) do
+        local flags = bit.bor(hotkey.modifiers,
+            hotkey_support.WIN32.MOD_NOREPEAT)
+        local is_registered = user32.RegisterHotKey(nil, index, flags,
+            hotkey.virtual_key) ~= 0
+
+        if is_registered then
+            hotkey.id = index
+            registered[#registered + 1] = hotkey
+        else
+            local code = tonumber(kernel32.GetLastError())
+            failures[#failures + 1] = string.format("%s: %s",
+                hotkey.name, hotkey_support.describe_registration_error(code))
+        end
+    end
+
+    return registered, failures
+end
+
+function hotkey_support.unregister_all(registered)
+    for _, hotkey in ipairs(registered) do
+        user32.UnregisterHotKey(nil, hotkey.id)
+    end
+end
+
+-- Status lines go to stderr so --json keeps one JSON object per stdout line.
+function hotkey_support.write_banner(registered)
+    local names = {}
+    local mac_names = {}
+    for _, hotkey in ipairs(registered) do
+        names[#names + 1] = hotkey.name
+        mac_names[#mac_names + 1] = hotkey_support.format_mac_name(hotkey.name)
+    end
+
+    io.stderr:write(string.format(
+        "fshot: listening for %s (region select); Ctrl+C to quit\n",
+        table.concat(names, ", ")))
+    if #mac_names > 0 then
+        io.stderr:write(string.format("fshot: on a Mac over RDP press %s\n",
+            table.concat(mac_names, ", ")))
+    end
+end
+
+function hotkey_support.write_registration_failures(registered, failures)
+    if #registered == 0 then
+        io.stderr:write("fshot: no hotkey could be registered:\n")
+        for _, failure in ipairs(failures) do
+            io.stderr:write("         " .. failure .. "\n")
+        end
+        io.stderr:write("       pick a free combo with --hotkey, "
+            .. "e.g. --hotkey ctrl+alt+shift+s\n")
+        return
+    end
+
+    for _, failure in ipairs(failures) do
+        io.stderr:write("fshot: warning: cannot register " .. failure .. "\n")
+    end
+end
+
+-- Runs the region selector (plus save/copy/exec) for every hotkey press
+-- until the process is stopped. A cancelled or failed capture is reported
+-- and the loop keeps listening. Returns the process exit code.
+--
+-- Ctrl+C ends the process through the console's default handler; Windows
+-- releases the hotkeys when the registering thread exits. A Lua console
+-- handler is not used because it would run on another OS thread.
+function hotkey_support.run_loop(options, report)
+    local registered, failures = hotkey_support.register_all(options.hotkeys)
+    hotkey_support.write_registration_failures(registered, failures)
+    if #registered == 0 then
+        return 1
+    end
+    hotkey_support.write_banner(registered)
+
+    -- WM_HOTKEY is a thread message (hwnd NULL). While the selector or
+    -- editor runs its own loop, presses arrive there and DispatchMessageW
+    -- drops them, so a second press cannot start a nested selection.
+    local exit_code = 0
+    local message = ffi.new("MSG")
+    while true do
+        local result = user32.GetMessageW(message, nil, 0, 0)
+        if result == 0 then
+            break
+        end
+        if result == -1 then
+            io.stderr:write("fshot: hotkey message loop failed: "
+                .. win_error_message() .. "\n")
+            exit_code = 1
+            break
+        end
+
+        if message.message == hotkey_support.WIN32.WM_HOTKEY then
+            capture_delivery.capture_and_deliver(options, report)
+            -- Redirected stdout is fully buffered; flush so each summary
+            -- reaches a log now, not when the loop is killed (and lost).
+            io.stdout:flush()
+        end
+    end
+
+    hotkey_support.unregister_all(registered)
+    return exit_code
 end
 
 --------------------------------------------------------------------------------
@@ -6419,6 +7119,138 @@ local function run_tests()
             and tostring(stdout_path_error):find("no saved file", 1, true) ~= nil,
         tostring(stdout_path_error))
 
+    -- Hotkey parsing and --hotkey options. The do-block keeps these locals
+    -- out of run_tests' scope, which is close to Lua's 200-local limit.
+    do
+        local function has_text(message, expected)
+            return tostring(message):find(expected, 1, true) ~= nil
+        end
+
+        local default_hotkey = hotkey_support.parse(hotkey_support.DEFAULT)
+        check("default hotkey is Ctrl+Alt+A",
+            default_hotkey ~= nil and default_hotkey.name == "Ctrl+Alt+A"
+                and default_hotkey.virtual_key == 0x41
+                and default_hotkey.modifiers == bit.bor(
+                    hotkey_support.WIN32.MOD_CONTROL,
+                    hotkey_support.WIN32.MOD_ALT),
+            default_hotkey and default_hotkey.name)
+
+        local mac_alias = hotkey_support.parse("Option+Control+a")
+        check("hotkey accepts Mac names in any order and case",
+            mac_alias ~= nil and mac_alias.name == "Ctrl+Alt+A",
+            mac_alias and mac_alias.name)
+
+        local spaced = hotkey_support.parse(" ctrl + shift + PrintScreen ")
+        check("hotkey trims spaces and maps PrintScreen",
+            spaced ~= nil and spaced.name == "Ctrl+Shift+PrintScreen"
+                and spaced.virtual_key == 0x2C,
+            spaced and spaced.name)
+
+        local function_key = hotkey_support.parse("win+f24")
+        check("hotkey maps F24 to VK 0x87",
+            function_key ~= nil and function_key.virtual_key == 0x87)
+
+        local bare_f13 = hotkey_support.parse("f13")
+        local bare_print = hotkey_support.parse("printscreen")
+        check("hotkey allows bare F13 and PrintScreen",
+            bare_f13 ~= nil and bare_print ~= nil)
+
+        local invalid_cases = {
+            { text = "ctrl+foo", expected = 'unknown key "foo"' },
+            { text = "ctrl+alt", expected = "no key after the modifiers" },
+            { text = "a", expected = "a bare A would stop it typing" },
+            { text = "f5", expected = "a bare F5 would stop it typing" },
+            { text = "ctrl+a+b", expected = "more than one key (A and b)" },
+            { text = "ctrl++a", expected = "empty key name" },
+            { text = "ctrl+f25", expected = 'unknown key "f25"' },
+        }
+        for _, case in ipairs(invalid_cases) do
+            local parsed, parse_error = hotkey_support.parse(case.text)
+            check(string.format("hotkey rejects %q with a reason", case.text),
+                parsed == nil and has_text(parse_error, case.expected),
+                tostring(parse_error))
+        end
+
+        local list = hotkey_support.parse_list(
+            "ctrl+alt+a,ctrl+shift+printscreen")
+        check("hotkey list parses two combos in order",
+            list ~= nil and #list == 2
+                and list[2].name == "Ctrl+Shift+PrintScreen")
+
+        local duplicate, duplicate_error =
+            hotkey_support.parse_list("ctrl+alt+a,alt+ctrl+a")
+        check("hotkey list rejects the same combo twice",
+            duplicate == nil and has_text(duplicate_error, "listed twice"),
+            tostring(duplicate_error))
+
+        local empty, empty_error = hotkey_support.parse_list(" ")
+        check("hotkey list rejects an empty string",
+            empty == nil and has_text(empty_error, "empty"),
+            tostring(empty_error))
+
+        local trailing, trailing_error =
+            hotkey_support.parse_list("ctrl+alt+a,")
+        check("hotkey list rejects a trailing comma",
+            trailing == nil and has_text(trailing_error, "empty key name"),
+            tostring(trailing_error))
+
+        check("Mac spelling of Ctrl+Alt+A is Control+Option+A",
+            hotkey_support.format_mac_name("Ctrl+Alt+A") == "Control+Option+A")
+        check("Mac spelling is omitted for Win and PrintScreen combos",
+            hotkey_support.format_mac_name("Win+Shift+X") == nil
+                and hotkey_support.format_mac_name("Ctrl+PrintScreen") == nil)
+
+        local bad_config, bad_config_error =
+            validate_config({ hotkey = "ctrl+nope" }, "config.lua")
+        check("config rejects an invalid hotkey",
+            bad_config == nil
+                and has_text(bad_config_error, 'unknown key "nope"'),
+            tostring(bad_config_error))
+
+        if IS_WINDOWS then
+            local defaulted = parse_options({ "--hotkey", "--clip" }, {})
+            check("--hotkey without a combo uses Ctrl+Alt+A and keeps --clip",
+                defaulted ~= nil and defaulted.hotkeys[1].name == "Ctrl+Alt+A"
+                    and defaulted.clipboard and defaulted.target == "select")
+
+            local configured = parse_options({ "--hotkey" }, { hotkey = "f13" })
+            check("--hotkey without a combo uses the configured hotkey",
+                configured ~= nil and configured.hotkeys[1].name == "F13")
+
+            local explicit = parse_options({ "--hotkey", "win+shift+x" },
+                { hotkey = "f13" })
+            check("--hotkey COMBO overrides the configured hotkey",
+                explicit ~= nil and explicit.hotkeys[1].name == "Win+Shift+X")
+
+            local bad_combo, bad_combo_error =
+                parse_options({ "--hotkey", "ctrl+foo" }, {})
+            check("--hotkey reports an invalid combo",
+                bad_combo == nil
+                    and has_text(bad_combo_error, "--hotkey: invalid hotkey"),
+                tostring(bad_combo_error))
+
+            local with_region, with_region_error =
+                parse_options({ "--region", "0,0,1,1", "--hotkey" }, {})
+            check("--hotkey rejects --region",
+                with_region == nil and has_text(with_region_error,
+                    "cannot combine --hotkey with --region"),
+                tostring(with_region_error))
+
+            local with_stdout, with_stdout_error =
+                parse_options({ "--hotkey", "--stdout" }, {})
+            check("--hotkey rejects --stdout",
+                with_stdout == nil and has_text(with_stdout_error,
+                    "cannot combine --hotkey with --stdout"),
+                tostring(with_stdout_error))
+        else
+            local off_windows, off_windows_error =
+                parse_options({ "--hotkey" }, {})
+            check("--hotkey explains it is Windows-only",
+                off_windows == nil and has_text(off_windows_error, "Windows"),
+                tostring(off_windows_error))
+        end
+    end
+
     local exec_options, exec_error = parse_options({ "--exec", "echo hi" }, {})
     check("parse_options accepts --exec with a saved file",
         exec_options ~= nil and exec_options.exec == "echo hi", exec_error)
@@ -6806,214 +7638,11 @@ local function main(arguments)
         return 0
     end
 
-    if options.delay_ms > 0 then
-        io.stderr:write(string.format("fshot: capturing in %d ms...\n", options.delay_ms))
-        sleep_ms(options.delay_ms)
+    if options.hotkeys then
+        return hotkey_support.run_loop(options, report)
     end
 
-    local started_at = now_ms()
-    local image, capture_error
-
-    if options.target == "active" then
-        local window, window_error = platform_active_window()
-        if not window then
-            io.stderr:write("fshot: " .. window_error .. "\n")
-            return 1
-        end
-        image, capture_error = platform_capture_window(window)
-    elseif options.target == "window" then
-        local window, window_error, match_count = resolve_window(options.window_query)
-        if not window then
-            io.stderr:write("fshot: " .. window_error .. "\n")
-            return 1
-        end
-        if match_count > 1 then
-            io.stderr:write(string.format(
-                "fshot: %d windows matched %q; capturing %q (%s)\n",
-                match_count, options.window_query, window.title, window.process or "?"))
-        end
-        image, capture_error = platform_capture_window(window)
-    elseif options.target == "region" then
-        image, capture_error = capture_region(options.region.x, options.region.y,
-            options.region.width, options.region.height)
-    elseif options.target == "select" then
-        image, capture_error = platform_select_region()
-        -- Dragging is user time, not capture latency; time the work after release.
-        started_at = now_ms()
-    else
-        local bounds, bounds_error = platform_screen_bounds()
-        if not bounds then
-            io.stderr:write("fshot: " .. bounds_error .. "\n")
-            return 1
-        end
-        image, capture_error = capture_region(bounds.x, bounds.y,
-            bounds.width, bounds.height)
-    end
-
-    if not image then
-        io.stderr:write("fshot: " .. capture_error .. "\n")
-        return 1
-    end
-
-    for _, warning in ipairs(image.warnings or {}) do
-        io.stderr:write("fshot: warning: " .. warning .. "\n")
-    end
-
-    if options.edit then
-        local result, edit_error = win_edit_image(image, options)
-        if not result then
-            io.stderr:write("fshot: " .. tostring(edit_error) .. "\n")
-            return 1
-        end
-
-        local summary_image = {
-            width = result.width or image.width,
-            height = result.height or image.height,
-            x = image.x,
-            y = image.y,
-            source = image.source,
-        }
-
-        local exec_ok = true
-        local exec_status = nil
-        if options.exec then
-            exec_ok, exec_status = run_exec_hook(options.exec, result.path)
-        end
-
-        if options.json then
-            print(json_summary(summary_image, result.path, result.bytes, result.compressed,
-                result.elapsed_ms, result.copied, result.path_copied))
-        else
-            local compression = result.compressed and "zlib" or "stored"
-            local summary = string.format("%dx%d  %s  %s  %d ms",
-                summary_image.width, summary_image.height, format_bytes(result.bytes),
-                compression, result.elapsed_ms)
-            if result.stdout then
-                report(string.format("PNG written to stdout  %s", summary))
-            elseif result.path and result.path_copied then
-                local copied_kind = (options.clip_path == "md") and "markdown" or "path"
-                report(string.format("%s  %s  (%s copied)",
-                    result.path, summary, copied_kind))
-            elseif result.path and result.copied then
-                report(string.format("%s  %s  (also copied to clipboard)",
-                    result.path, summary))
-            elseif result.path then
-                report(string.format("%s  %s", result.path, summary))
-            else
-                report(string.format("copied to clipboard  %s", summary))
-            end
-        end
-
-        if not exec_ok then
-            io.stderr:write(string.format(
-                "fshot: --exec %q failed with status %s; the image is at %s\n",
-                options.exec, tostring(exec_status), tostring(result.path)))
-            return 1
-        end
-        return 0
-    end
-
-    local png, png_size_or_error, compressed = encode_png(image, options.compress)
-    if not png then
-        io.stderr:write("fshot: PNG encoding failed: " .. tostring(png_size_or_error) .. "\n")
-        return 1
-    end
-
-    local png_size = png_size_or_error
-
-    local output_path = nil
-    if options.stdout then
-        local written, write_error = write_stdout_binary(png, png_size)
-        if not written then
-            io.stderr:write("fshot: " .. write_error .. "\n")
-            return 1
-        end
-    elseif options.write_file then
-        local path_error
-        output_path, path_error = resolve_output_path(options.output, options)
-        if not output_path then
-            io.stderr:write("fshot: " .. path_error .. "\n")
-            io.stderr:write("fshot: set a writable directory with --out, FSHOT_DIR, "
-                .. "or ~/.config/fshot/config.lua\n")
-            return 1
-        end
-
-        local write_ok, write_error = write_binary_file(output_path, png, png_size)
-        if not write_ok then
-            io.stderr:write("fshot: " .. write_error .. "\n")
-            return 1
-        end
-    end
-
-    local clipboard_ok = false
-    if options.clipboard then
-        local copied, clipboard_error, clipboard_warnings = platform_copy_clipboard(
-            image, png, png_size)
-        if not copied then
-            io.stderr:write("fshot: " .. tostring(clipboard_error) .. "\n")
-            if output_path then
-                io.stderr:write(string.format(
-                    "fshot: the image was still written to %s\n", output_path))
-            end
-            return 1
-        end
-        clipboard_ok = true
-        for _, warning in ipairs(clipboard_warnings or {}) do
-            io.stderr:write("fshot: warning: " .. warning .. "\n")
-        end
-    end
-
-    local path_copied = false
-    if options.clip_path then
-        local copied_path, path_copy_error = copy_saved_path(output_path, options.clip_path)
-        if not copied_path then
-            io.stderr:write("fshot: " .. tostring(path_copy_error) .. "\n")
-            if output_path then
-                io.stderr:write(string.format(
-                    "fshot: the image was still written to %s\n", output_path))
-            end
-            return 1
-        end
-        path_copied = true
-    end
-
-    local exec_ok = true
-    local exec_status = nil
-    if options.exec then
-        exec_ok, exec_status = run_exec_hook(options.exec, output_path)
-    end
-
-    local elapsed_ms = now_ms() - started_at
-
-    if options.json then
-        print(json_summary(image, output_path, png_size, compressed, elapsed_ms,
-            clipboard_ok, path_copied))
-    else
-        local compression = compressed and "zlib" or "stored"
-        local summary = string.format("%dx%d  %s  %s  %d ms",
-            image.width, image.height, format_bytes(png_size), compression, elapsed_ms)
-        if options.stdout then
-            report(string.format("PNG written to stdout  %s", summary))
-        elseif output_path and path_copied then
-            local copied_kind = (options.clip_path == "md") and "markdown" or "path"
-            report(string.format("%s  %s  (%s copied)", output_path, summary, copied_kind))
-        elseif output_path and clipboard_ok then
-            report(string.format("%s  %s  (also copied to clipboard)", output_path, summary))
-        elseif output_path then
-            report(string.format("%s  %s", output_path, summary))
-        else
-            report(string.format("copied to clipboard  %s", summary))
-        end
-    end
-
-    if not exec_ok then
-        io.stderr:write(string.format(
-            "fshot: --exec %q failed with status %s; the image is at %s\n",
-            options.exec, tostring(exec_status), tostring(output_path)))
-        return 1
-    end
-
-    return 0
+    return capture_delivery.capture_and_deliver(options, report)
 end
 
 local exit_code = main({ ... })
