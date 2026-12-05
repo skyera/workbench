@@ -652,8 +652,8 @@ Configuration:
     filename    os.date format for the file stem (no path separators)
     hotkey      combo used by --hotkey without an argument
   FSHOT_DIR overrides output_dir. Without any configuration, captures are
-  written to ~/Pictures/shots (created on demand); use --out . to save into
-  the current directory.
+  written to D:\screenshots when a D: drive exists, else ~/Pictures/shots
+  (created on demand); use --out . to save into the current directory.
 
 Editor (--edit, Windows only):
   --tool NAME          Annotation tool: rect, oval, arrow, text, highlight,
@@ -5552,7 +5552,24 @@ end
 --------------------------------------------------------------------------------
 
 local DEFAULT_FILENAME_TEMPLATE = "shot-%Y%m%d-%H%M%S"
+-- Captures go to D:\screenshots when the D:\ root exists, else to
+-- ~/Pictures/shots. An empty removable drive (e.g. a DVD drive without a
+-- disc) reports its root as missing, so it falls back to the home folder.
 local DEFAULT_OUTPUT_DIRECTORY = join_path(home_directory(), "Pictures/shots")
+
+-- Scoped in a do block: the main chunk is at LuaJIT's 200-local limit.
+do
+    local preferred_drive_root = "D:\\"
+    local preferred_output_directory = "D:\\screenshots"
+
+    if IS_WINDOWS then
+        local attributes = kernel32.GetFileAttributesW(
+            utf8_to_wide(preferred_drive_root))
+        if attributes ~= hotkey_support.WIN32.INVALID_FILE_ATTRIBUTES then
+            DEFAULT_OUTPUT_DIRECTORY = preferred_output_directory
+        end
+    end
+end
 
 local CONFIG_KEYS = {
     output_dir = true,
@@ -7379,6 +7396,22 @@ local function run_tests()
     check("validate_config accepts output_dir and filename",
         validated_config ~= nil and validated_config.output_dir == "tmp/shots",
         validated_config_error)
+
+    -- Scoped: the test function is near LuaJIT's 200-local limit.
+    do
+        -- Recomputes the expectation from the live drive table.
+        local has_drive_d = IS_WINDOWS
+            and kernel32.GetFileAttributesW(utf8_to_wide("D:\\"))
+                ~= hotkey_support.WIN32.INVALID_FILE_ATTRIBUTES
+        local expected_directory =
+            join_path(home_directory(), "Pictures/shots")
+        if has_drive_d then
+            expected_directory = "D:\\screenshots"
+        end
+        check("default output directory is D:\\screenshots when D: exists",
+            DEFAULT_OUTPUT_DIRECTORY == expected_directory,
+            DEFAULT_OUTPUT_DIRECTORY)
+    end
 
     local unknown_config, unknown_config_error = validate_config({ outputdir = "tmp" }, "test")
     check("validate_config rejects unknown keys with the valid list",
