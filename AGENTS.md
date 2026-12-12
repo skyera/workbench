@@ -1,19 +1,19 @@
 # Agent Instructions
 
-For any issue, feature request, review, or modification task, the agent MUST follow this workflow:
+For any issue, feature request, review, or modification task, the agent MUST
+follow the [Request & Issue Workflow](#request--issue-workflow):
 
-1.  **Research & Think**: Analyze the request (including any review notes), explore the relevant parts of the codebase, and identify the root cause or optimal design for the change.
-2.  **Design & Plan**: Formulate a clear plan of action and verification strategy.
-    *   **Verification Strategy**: For every change, **ALWAYS consider and define how to verify/validate the change** (e.g., test suites, manual verification commands, edge-case checks) before writing code.
-    *   **UI / Command Mockup**: If the task involves a TUI, GUI, or command output, **ALWAYS show a visual mockup UI or sample output preview**.
-    *   **Error Handling**: Account for failure scenarios and ensure the user receives clear, actionable error messages explaining why an action failed.
-    *   **Recommendation**: Give clear, actionable recommendations with rationale.
-    *   **ALWAYS show the user the plan/design before making any code changes.**
-3.  **Approval Gate**: Wait for user approval before starting implementation (unless the user has indicated auto-approval).
-4.  **Implement**: Perform surgical and idiomatic changes to the codebase directly. Ensure robust error handling with transparent, informative error messages.
-5.  **Verify**: Validate the changes through testing, manual verification, or relevant shell commands to ensure the solution is correct and does not introduce regressions. Double check and verify every fix/solution thoroughly before concluding.
+1.  **Research** the request (including any review notes) and the relevant code
+    to find the root cause or the best design.
+2.  **Show the plan** before changing code: design, error handling,
+    verification plan, mockup, recommendation, and diff.
+3.  **Wait for approval** unless the user has indicated auto-approval.
+4.  **Implement** surgical, idiomatic changes with robust error handling and
+    transparent, informative error messages.
+5.  **Verify** as described in
+    [Verification & Validation Guidelines](#verification--validation-guidelines).
 
-Verification is the only path to finality. Do not assume success. Always double check and verify every fix or solution for correctness.
+Verification is the only path to finality. Do not assume success.
 
 ## Code Readability & Organization
 
@@ -102,7 +102,7 @@ well-organized code over compact code.
             (`-- increment i` above `i = i + 1`).
         *   **Keep them true**: Update or delete a comment whenever the code
             it describes changes.
-    *   Prefer `local` variables and named functions for substantial logic. Use multiline tables for complex records and state objects.
+    *   Use multiline tables for complex records and state objects.
     *   Keep FFI declarations grouped by API or platform. Name constants instead of scattering unexplained flags and numeric values (e.g., `local O_RDWR = 2`, `local WNOHANG = 1`).
 
     ```lua
@@ -232,7 +232,7 @@ and choose the method that fits what changed:
 *   **Automated Tests**: Run the narrowest relevant test first, then the full suite (`--test`, unit tests, integration tests). Add new test cases covering the change and edge cases.
 *   **Live Verification**: Execute the actual command or utility in the environment to confirm the fix works in practice.
 *   **Edge Cases & Regressions**: Test boundary inputs, invalid parameters, error handling, and ensure existing behavior is preserved.
-*   **Verification is Mandatory**: Never assume a fix works without running verification commands and inspecting output.
+*   **Definition of Done**: Any non-trivial change must include verification. A task is complete only when (1) the requested change is implemented, (2) appropriate tests or validation have been performed, and (3) the verification results are reported. Never mark a task complete based only on implementation, and never assume a fix works without running verification commands and inspecting their output. When testing is possible, verify actual behavior before reporting success.
 *   **Report Evidence**: End each task with a `Verified:` block listing the real commands run and their results, taken from actual output (never assumed).
 *   **If Something Cannot Be Verified** (e.g. Windows-only code on Linux), state exactly what was not verified and why. Never describe it as passing.
 
@@ -245,13 +245,9 @@ and choose the method that fits what changed:
 ## Request & Issue Workflow
 
 ### 0. Default Response for Questions, Features & New Functions
-When the user asks a question, requests a feature, or asks for a new function or command, the agent MUST respond in this order and then stop:
+When the user asks a question, requests a feature, or asks for a new function or command, the agent MUST respond with steps 1–6 of section 2 below (think, design, verification plan, mockup, recommendation, draft), then stop:
 
-1.  **Think**: Analyze the request and the relevant code first. State the problem or requirement in a few sentences.
-2.  **Design**: Show the proposed design: what changes, where (files/functions), and how it works, including error handling.
-3.  **Recommendation**: Give one clear recommendation with rationale. Mention alternatives only briefly, with their tradeoffs.
-4.  **Mockup UI / Sample Output**: For any TUI, GUI, or command output, show a realistic mockup, including error states.
-5.  **Ask for Approval**: End by explicitly asking the user to approve (e.g., *"Approve? Reply 'doit' to implement or 'ship' to implement, verify, commit, and push."*). Do NOT modify files until the user approves.
+*   **Ask for Approval**: End by explicitly asking the user to approve (e.g., *"Approve? Reply 'doit' to implement or 'ship' to implement, verify, commit, and push."*). Do NOT modify files until the user approves.
 
 ### 1. User Questions, Checks & Diagnostic Inquiries
 When the user asks a question, requests a health check, asks for current behavior, or inquires about best practices (e.g., *"check ... server"*, *"is X good?"*, *"what is the current behavior?"*, *"what is the best practice?"*, *"should I change X to Y?"*), the agent MUST:
@@ -265,18 +261,17 @@ When the user asks a question, requests a health check, asks for current behavio
 ### 2. Modification, Feature & Fix Requests
 When the user asks to implement, modify, fix, or update something (e.g., *"fix ..."*, *"make X do Y"*, *"update ..."*), the agent MUST:
 
-1.  **Think & Analyze**: Explain the root cause or understand the requirement clearly.
+1.  **Think & Analyze**: Analyze the request and the relevant code first. State the root cause or requirement clearly in a few sentences.
     *   **Show the Investigation Trail**: Before stating a root cause, list the decisive commands used to find it (reproduction, grep/search, log or state inspection), each with a one-line result. Keep them copy-pasteable and in order. Skip noise; keep dead ends only when they ruled out a likely suspect. Finish with a short "Troubleshoot it yourself" tip. If the cause is not confirmed, label it **Hypothesis** and give the command that would confirm it.
-2.  **Propose a Solution & Design**: Explain what needs to change, the plan of action, and why. Ensure error handling and user-facing error messages are defined.
+2.  **Propose a Solution & Design**: Explain what needs to change, where (files/functions), how it works, the plan of action, and why. Ensure error handling and user-facing error messages are defined.
 3.  **Define Verification / Validation Plan**: Explicitly state how the change will be tested and validated (commands to run, expected results, edge cases).
 4.  **Show Mockup UI / Command Output**: If the request involves TUI, GUI, or command output, provide a realistic mockup or sample output preview (including error states if applicable).
-5.  **Give Recommendation**: Provide your professional recommendation and options.
+5.  **Give Recommendation**: Give one clear recommendation with rationale. Mention alternatives only briefly, with their tradeoffs.
 6.  **Show Code Comparison / Draft**: Present a before/after diff or draft so the user can see exactly what changes before writing to disk.
 7.  **Approval Mode**:
     *   **"next"**: Move to the next open issue and present it for review only. Show, in order: (1) **Problem**: what the user sees, with a reproduction or evidence; (2) **Investigation**: the decisive commands run and what each showed; (3) **Root Cause**: why it happens, with `file:line` references; (4) **Solution**: the proposed fix, error handling, and verification plan; (5) **Code Change**: a before/after diff of the exact code to change. Then ask for approval (*"Approve? Reply 'doit' or 'ship'."*). "next" is NOT approval: do not modify files.
     *   **"doit"** / **"do it"**: Treat as approval. Proceed immediately with implementation and verification without asking for confirmation. Do not commit or push unless also asked.
-    *   **"ship"**: Treat as approval for the whole flow: implement, verify, commit, and push, without stopping to ask (see Commit Workflow).
-    *   **"fix it"** / **"fix #N"**: Same as "ship": implement, verify, commit, and push, without stopping to ask.
+    *   **"ship"** / **"fix it"** / **"fix #N"**: Treat as approval for the whole flow without stopping to ask; see [Commit Workflow](#commit-workflow).
     *   If the user has indicated **"approve always"**, **"auto approve"**, or explicitly asks to implement directly: proceed immediately with implementation and verification without asking for confirmation.
     *   If the user requests to see a draft or review first (e.g., *"show me the draft"*, *"let me review before commit/modify"*): **display the draft and WAIT for user approval before writing or modifying any files.**
     *   Otherwise: **WAIT for user approval before applying changes or starting implementation.**
