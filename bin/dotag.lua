@@ -3,8 +3,8 @@
   dotag.lua - High-Performance Cross-Platform Source Code Indexer & TUI.
   Generates cscope, ctags, and filenametags databases for Vim/Neovim.
   Powered by LuaJIT & FFI. Single-file, zero external Lua dependencies.
-  Runs natively on both Windows (Win32 Console/Process/File FFI) and
-  Linux/POSIX.
+  Runs natively on Windows (Win32 Console/Process/File FFI), Linux and
+  macOS (POSIX FFI).
 
   Features:
     - Tri-Engine Indexing: Simultaneously creates cscope, ctags, and
@@ -61,6 +61,7 @@ local bit = require("bit")
 
 local OS = ffi.os
 local IS_WINDOWS = (OS == "Windows")
+local IS_MACOS   = (OS == "OSX")
 local IS_POSIX   = (
     OS == "Linux"
     or OS == "OSX"
@@ -223,12 +224,7 @@ if IS_WINDOWS then
 else
     ffi.cdef[[
         // POSIX Console & Terminal
-        struct termios {
-            unsigned int c_iflag, c_oflag, c_cflag, c_lflag;
-            unsigned char c_line;
-            unsigned char c_cc[32];
-            unsigned int c_ispeed, c_ospeed;
-        };
+        struct termios;
         int tcgetattr(int fd, struct termios *termios_p);
         int tcsetattr(
             int fd,
@@ -257,15 +253,6 @@ else
 
         // POSIX Directory Traversal
         typedef void DIR;
-        struct dirent {
-            unsigned long d_ino;
-            long d_off;
-            unsigned short d_reclen;
-            unsigned char d_type;
-            char d_name[256];
-        };
-        DIR *opendir(const char *name);
-        struct dirent *readdir(DIR *dirp);
         int closedir(DIR *dirp);
 
         // POSIX Process Management
@@ -280,6 +267,81 @@ else
         int getpid(void);
     ]]
 end
+
+-- Struct layouts differ between macOS and Linux. Using the wrong one makes
+-- every file name read as empty and lets tcgetattr() overrun its buffer.
+if IS_MACOS then
+    ffi.cdef[[
+        struct termios {
+            unsigned long c_iflag, c_oflag, c_cflag, c_lflag;
+            unsigned char c_cc[20];
+            unsigned long c_ispeed, c_ospeed;
+        };
+        struct dirent {
+            uint64_t d_ino;
+            uint64_t d_seekoff;
+            uint16_t d_reclen;
+            uint16_t d_namlen;
+            uint8_t d_type;
+            char d_name[1024];
+        };
+    ]]
+elseif not IS_WINDOWS then
+    ffi.cdef[[
+        struct termios {
+            unsigned int c_iflag, c_oflag, c_cflag, c_lflag;
+            unsigned char c_line;
+            unsigned char c_cc[32];
+            unsigned int c_ispeed, c_ospeed;
+        };
+        struct dirent {
+            unsigned long d_ino;
+            long d_off;
+            unsigned short d_reclen;
+            unsigned char d_type;
+            char d_name[256];
+        };
+    ]]
+end
+
+-- On Intel Macs the plain symbols still use an old 32-bit inode layout; the
+-- struct above needs the $INODE64 versions. Apple Silicon has only the new
+-- layout, under the plain names.
+if IS_MACOS and ffi.arch == "x64" then
+    ffi.cdef[[
+        DIR *opendir(const char *name) __asm__("opendir$INODE64");
+        struct dirent *readdir(DIR *dirp) __asm__("readdir$INODE64");
+    ]]
+elseif not IS_WINDOWS then
+    ffi.cdef[[
+        DIR *opendir(const char *name);
+        struct dirent *readdir(DIR *dirp);
+    ]]
+end
+
+-- Kernel and libc constants whose values differ between macOS and Linux.
+local LINUX_CONSTANTS = {
+    ICANON = 0x0002,
+    ISIG = 0x0001,
+    VTIME = 5,              -- index into termios.c_cc
+    VMIN = 6,               -- index into termios.c_cc
+    TIOCGWINSZ = 0x5413,
+    CLOCK_MONOTONIC = 1,
+    O_CREAT = 0x0040,
+    O_TRUNC = 0x0200,
+}
+local MACOS_CONSTANTS = {
+    ICANON = 0x0100,
+    ISIG = 0x0080,
+    VTIME = 17,
+    VMIN = 16,
+    TIOCGWINSZ = 0x40087468,
+    CLOCK_MONOTONIC = 6,
+    O_CREAT = 0x0200,
+    O_TRUNC = 0x0400,
+}
+local POSIX = IS_MACOS and MACOS_CONSTANTS or LINUX_CONSTANTS
+local TERMIOS_ECHO = 0x0008 -- same value on macOS and Linux
 
 --------------------------------------------------------------------------------
 -- Default Configuration Constants
@@ -360,7 +422,7 @@ local function get_time_sec()
         if ok and val then return val end
     elseif IS_POSIX then
         local ts = ffi.new("struct timespec")
-        if ffi.C.clock_gettime(1, ts) == 0 then -- CLOCK_MONOTONIC = 1
+        if ffi.C.clock_gettime(POSIX.CLOCK_MONOTONIC, ts) == 0 then
             return tonumber(ts.tv_sec) + tonumber(ts.tv_nsec) / 1e9
         end
     end
@@ -762,11 +824,16 @@ function Term.enable_raw()
         if ffi.C.tcgetattr(0, Term.orig_termios) == 0 then
             local raw = ffi.new("struct termios")
             ffi.copy(raw, Term.orig_termios, ffi.sizeof("struct termios"))
-            -- ICANON (0x0002), ECHO (0x0008), ISIG (0x0001)
-            local cooked_flags = bit.bor(0x0002, 0x0008, 0x0001)
+            local cooked_flags = bit.bor(
+                POSIX.ICANON,
+                TERMIOS_ECHO,
+                POSIX.ISIG
+            )
             raw.c_lflag = bit.band(raw.c_lflag, bit.bnot(cooked_flags))
-            raw.c_cc[5] = 0 -- VTIME = 0 (non-blocking)
-            raw.c_cc[6] = 0 -- VMIN  = 0 (non-blocking)
+
+            -- Both zero: read() returns at once when no key is waiting.
+            raw.c_cc[POSIX.VTIME] = 0
+            raw.c_cc[POSIX.VMIN] = 0
             ffi.C.tcsetattr(0, 0, raw)
         end
     end
@@ -816,8 +883,7 @@ function Term.get_size()
         end
     else
         local ws = ffi.new("struct winsize")
-        local TIOCGWINSZ = 0x5413
-        local ioctl_ok = ffi.C.ioctl(0, TIOCGWINSZ, ws) == 0
+        local ioctl_ok = ffi.C.ioctl(0, POSIX.TIOCGWINSZ, ws) == 0
         if ioctl_ok and ws.ws_col > 0 and ws.ws_row > 0 then
             cols = ws.ws_col
             rows = ws.ws_row
@@ -1060,6 +1126,26 @@ local function detect_tools()
     }
 end
 
+-- Returns advice lines when the ctags on PATH is the BSD one Apple ships, which
+-- has neither --version nor the -L option dotag needs; otherwise returns nil.
+-- Each line is short enough to stay whole in the TUI log at 90 columns.
+local function find_apple_ctags_advice()
+    if not IS_MACOS or command_exists("ctags") then
+        return nil
+    end
+
+    local result = os.execute("command -v ctags >/dev/null 2>&1")
+    local is_on_path = result == 0 or result == true
+    if not is_on_path then
+        return nil
+    end
+    return {
+        "ctags is Apple's version, which lacks -L.",
+        "Run: brew install universal-ctags",
+        "Then put Homebrew's bin directory first in PATH.",
+    }
+end
+
 -- Checks that the external program a discovery method needs is installed.
 -- Call before cleaning so a missing tool never costs the user their databases.
 -- Returns true, or false plus a short reason.
@@ -1146,7 +1232,7 @@ local function add_candidate_file(
     table.insert(files_out, rel_path)
 end
 
--- readdir() d_type values (Linux <dirent.h>).
+-- readdir() d_type values (<dirent.h>, same on Linux and macOS).
 local DT_UNKNOWN = 0
 local DT_DIR = 4
 
@@ -1537,11 +1623,9 @@ end
 --------------------------------------------------------------------------------
 local ProcessRunner = {}
 
--- POSIX values are Linux-specific, matching the FFI struct layouts above.
+-- These POSIX values are the same on Linux and macOS; see POSIX for the rest.
 local O_WRONLY = 1
 local O_RDWR = 2
-local O_CREAT = 64              -- octal 0100
-local O_TRUNC = 512             -- octal 01000
 local STDERR_FILE_MODE = 384    -- octal 0600: captured errors may contain paths
 local STDOUT_FD = 1
 local STDERR_FD = 2
@@ -1637,7 +1721,7 @@ local function redirect_child_output(stderr_path)
         -- open() is variadic: pass the mode as a C integer, not a Lua double.
         local stderr_fd = ffi.C.open(
             stderr_path,
-            bit.bor(O_WRONLY, O_CREAT, O_TRUNC),
+            bit.bor(O_WRONLY, POSIX.O_CREAT, POSIX.O_TRUNC),
             ffi.new("unsigned int", STDERR_FILE_MODE)
         )
         if stderr_fd >= 0 then
@@ -1903,7 +1987,11 @@ function TUI.init_config()
     if tools.ctags then
         TUI.log("[INFO] ctags detected in PATH.")
     else
-        TUI.log("[WARN] ctags not found in PATH.")
+        local advice_lines = find_apple_ctags_advice()
+            or { "ctags not found in PATH." }
+        for _, line in ipairs(advice_lines) do
+            TUI.log("[WARN] " .. line)
+        end
     end
 end
 
@@ -2562,8 +2650,12 @@ function TUI.render()
     end
 
     -- 1. Header Box
-    local os_label = IS_WINDOWS and "Windows / Win32 FFI"
-        or "Linux / POSIX FFI"
+    local os_label = "Linux / POSIX FFI"
+    if IS_WINDOWS then
+        os_label = "Windows / Win32 FFI"
+    elseif IS_MACOS then
+        os_label = "macOS / POSIX FFI"
+    end
     local raw_cwd = get_cwd()
     local title_left = string.format(" DOTAG TUI v1.2 [%s] ", os_label)
     local max_cwd_len = math.max(12, cols - utf8_col_width(title_left) - 14)
@@ -3763,6 +3855,10 @@ local function run_cli_batch(options)
         #failures,
         table.concat(failures, ", ")
     ))
+    local ctags_advice = find_apple_ctags_advice()
+    for _, line in ipairs(ctags_advice or {}) do
+        io.stderr:write("dotag: hint: " .. line .. "\n")
+    end
     return EXIT_RUNTIME_ERROR
 end
 
@@ -4539,6 +4635,31 @@ local function test_crawler_directory_probe(tester, sandbox)
     assert_eq(found_set["v1.2/inside.lua"], true, "Dotted directory is crawled")
 end
 
+-- Checks the FFI layouts against the sizes and offsets in the system headers.
+-- A mismatch breaks the crawler and raw keyboard input without any error.
+local function test_posix_struct_layouts(tester)
+    if OS ~= "Linux" and not IS_MACOS then
+        return
+    end
+
+    local expected = { termios_size = 60, lflag_offset = 12, name_offset = 19 }
+    if IS_MACOS then
+        expected = { termios_size = 72, lflag_offset = 24, name_offset = 21 }
+    end
+
+    local assert_eq = tester.assert_eq
+    assert_eq(ffi.sizeof("struct termios"), expected.termios_size,
+        "struct termios size matches " .. OS)
+    assert_eq(ffi.offsetof("struct termios", "c_lflag"), expected.lflag_offset,
+        "termios.c_lflag offset matches " .. OS)
+    assert_eq(ffi.offsetof("struct dirent", "d_name"), expected.name_offset,
+        "dirent.d_name offset matches " .. OS)
+
+    local timespec = ffi.new("struct timespec")
+    assert_eq(ffi.C.clock_gettime(POSIX.CLOCK_MONOTONIC, timespec), 0,
+        "Monotonic clock is available")
+end
+
 -- Tests that read or write files. Must run with the sandbox as working
 -- directory.
 local function run_filesystem_tests(tester, sandbox)
@@ -4612,6 +4733,7 @@ local function run_test_suite()
     local tester = new_tester()
 
     run_pure_tests(tester)
+    test_posix_struct_layouts(tester)
     run_sandboxed_tests(tester)
 
     return tester.report()
