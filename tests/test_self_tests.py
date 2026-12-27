@@ -2,7 +2,6 @@
 
 import os
 from pathlib import Path
-import pty
 import select
 import shutil
 import signal
@@ -11,6 +10,11 @@ import sys
 import tempfile
 import time
 import unittest
+
+try:
+    import pty
+except ImportError:
+    pty = None  # Windows: only the Linux-only TUI test needs it.
 
 
 ROOT = Path(__file__).resolve().parents[1]
