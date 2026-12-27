@@ -22,7 +22,7 @@
   Options:
     -l, --list           Print formatted socket table to stdout and exit
     -a, --all            Show all socket states (including ESTABLISHED, TIME_WAIT)
-    -k, --kill <PORT>    Terminate process(es) bound to <PORT> and exit
+    -k, --kill <PORT>    Terminate process(es) listening on TCP <PORT> and exit
     -S, --sudo           Relaunch under sudo to see/kill other users' sockets (Linux)
     --preview <PORT|PID> Print rich ANSI details card for a port or PID and exit
     --test               Run built-in automated self-test suite and exit
@@ -1703,6 +1703,51 @@ local function cmd_preview(target)
     print(C.b_cyan .. "==========================================================" .. C.reset)
 end
 
+-- Splits the sockets on `port` into what -k may kill and what it must not.
+-- Returns: listeners (pid -> name), the number of TCP listeners whose owner is
+-- hidden (Linux, other users), and labels of non-listening users of the port.
+local function find_kill_targets(sockets, port)
+    local listeners = {}
+    local hidden_owner_count = 0
+    local bystanders = {}
+
+    for _, s in ipairs(sockets) do
+        local is_listener = s.port == port and s.state == "LISTEN"
+        local is_hidden = s.pid == 0 and IS_POSIX
+
+        if is_listener and s.pid > 4 then
+            listeners[s.pid] = s.process
+        elseif is_listener and is_hidden then
+            hidden_owner_count = hidden_owner_count + 1
+        elseif s.port == port and not is_listener and s.pid > 4 then
+            table.insert(bystanders, string.format(
+                "%s (PID %d, %s %s)", s.process, s.pid, s.proto, s.state))
+        end
+    end
+    return listeners, hidden_owner_count, bystanders
+end
+
+-- Explains on stderr why -k found nothing to kill on `port`.
+local function report_no_kill_target(port, hidden_owner_count, bystanders)
+    if hidden_owner_count > 0 and not Backend.is_root() then
+        io.stderr:write(string.format(
+            "Port %d is in use but its owner is not visible "
+            .. "(another user's process).\n"
+            .. "Retry with: fport --sudo -k %d\n", port, port))
+        return
+    end
+
+    io.stderr:write(string.format(
+        "No user process is listening on TCP port %d.\n", port))
+    if #bystanders > 0 then
+        io.stderr:write(string.format(
+            "Not killed, because they only use the port without listening:\n"
+            .. "  %s\nTo pick one yourself, run: fport --all port:%d\n",
+            table.concat(bystanders, "\n  "), port))
+    end
+end
+
+-- Kills every process listening on TCP port `target`; exits 1 on any failure.
 local function cmd_kill_port(target)
     local port_num = tonumber(target)
     if not port_num then
@@ -1710,15 +1755,8 @@ local function cmd_kill_port(target)
         os.exit(1)
     end
     local sockets = Backend.get_sockets()
-    local pids = {}
-    local hidden_owner_count = 0
-    for _, s in ipairs(sockets) do
-        if s.port == port_num and s.pid > 4 then
-            pids[s.pid] = s.process
-        elseif s.port == port_num and s.pid == 0 and IS_POSIX then
-            hidden_owner_count = hidden_owner_count + 1
-        end
-    end
+    local pids, hidden_owner_count, bystanders =
+        find_kill_targets(sockets, port_num)
     local count = 0
     local failure_count = 0
     for pid, pname in pairs(pids) do
@@ -1733,13 +1771,7 @@ local function cmd_kill_port(target)
         end
     end
     if count == 0 then
-        if hidden_owner_count > 0 and not Backend.is_root() then
-            io.stderr:write(string.format(
-                "Port %d is in use but its owner is not visible (another user's process).\n"
-                .. "Retry with: fport --sudo -k %d\n", port_num, port_num))
-        else
-            io.stderr:write(string.format("No user process found bound to port %d.\n", port_num))
-        end
+        report_no_kill_target(port_num, hidden_owner_count, bystanders)
         os.exit(1)
     end
     if failure_count > 0 then
@@ -1810,6 +1842,24 @@ local function run_tests()
     assert_eq("text query keeps case-insensitive matching", hits[1] and hits[1].process,
         "OneDrive.Sync.Service.exe")
 
+    -- Kill targeting: only TCP listeners, never clients or UDP sockets.
+    local shared_port = {
+        { proto = "TCP", port = 5353, pid = 100, process = "server.exe",
+          state = "LISTEN" },
+        { proto = "UDP", port = 5353, pid = 200, process = "browser.exe",
+          state = "BOUND" },
+        { proto = "TCP", port = 5353, pid = 300, process = "client.exe",
+          state = "ESTABLISHED" },
+        { proto = "TCP", port = 80, pid = 400, process = "other.exe",
+          state = "LISTEN" },
+    }
+    local targets, _, bystanders = find_kill_targets(shared_port, 5353)
+    assert_eq("-k targets the TCP listener", targets[100], "server.exe")
+    assert_eq("-k spares UDP sockets", targets[200], nil)
+    assert_eq("-k spares connected clients", targets[300], nil)
+    assert_eq("-k spares other ports", targets[400], nil)
+    assert_eq("-k reports the processes it spared", #bystanders, 2)
+
     print(string.format("\nSelf-test summary: %d passed, %d failed.", passed, failed))
     if failed > 0 then os.exit(1) end
 end
@@ -1823,7 +1873,8 @@ High-Performance Interactive Port & Socket Inspector / Killer TUI (LuaJIT + FFI)
 Options:
   -l, --list           Print formatted port table to stdout and exit
   -a, --all            Include all TCP states (ESTABLISHED, TIME_WAIT) and UDP sockets
-  -k, --kill <PORT>    Terminate process(es) listening/bound on <PORT>
+  -k, --kill <PORT>    Terminate process(es) listening on TCP <PORT>
+                       (UDP sockets and connected clients are left alone)
   -S, --sudo           Relaunch under sudo so other users' sockets are visible
                        and killable (Linux; on Windows use an Administrator terminal)
   --preview <PORT|PID> Print detailed ANSI socket & process card for a port or PID
