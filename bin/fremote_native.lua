@@ -312,6 +312,8 @@ function native.spawn(args)
 
         local pid = ffi.C.fork()
         if pid == 0 then
+            -- Restore default SIGPIPE behavior for ssh and its child processes.
+            ffi.C.signal(SIGPIPE, ffi.cast('void (*)(int)', 0))
             ffi.C.dup2(pipes[1][0], 0)
             ffi.C.dup2(pipes[2][1], 1)
             ffi.C.dup2(pipes[3][1], 2)
@@ -489,7 +491,7 @@ function terminal.init()
                     or bit.bor(mode[0], ENABLE_VIRTUAL_TERMINAL_PROCESSING)
                 ffi.C.SetConsoleMode(handle, flags)
 
-            elseif id == STD_INPUT_HANDLE then
+            elseif id == STD_INPUT_HANDLE or id == STD_OUTPUT_HANDLE then
                 return nil, 'Interactive mode requires a console; use --list for redirected output'
             end
         end
@@ -605,6 +607,11 @@ function terminal.key()
     if terminal.pending:sub(1, 2) == '\27[' then
         local escape_sequence = terminal.pending:match('^\27%[[%d;]*[A-Za-z~]')
         if not escape_sequence then
+            -- Drop malformed or runaway CSI buffers so input cannot wedge.
+            if #terminal.pending > 16 or terminal.pending:match('^\27%[[%d;]*[^%d;A-Za-z~]') then
+                terminal.pending = ''
+                return 'esc'
+            end
             return nil
         end
         terminal.pending = terminal.pending:sub(#escape_sequence + 1)
@@ -615,6 +622,22 @@ function terminal.key()
             ['\27[6~'] = 'pgdown',
             ['\27[H'] = 'home',
             ['\27[F'] = 'end',
+            ['\27[1~'] = 'home',
+            ['\27[4~'] = 'end',
+        })[escape_sequence]
+    end
+
+    if terminal.pending:sub(1, 2) == '\27O' then
+        if #terminal.pending < 3 then
+            return nil
+        end
+        local escape_sequence = terminal.pending:sub(1, 3)
+        terminal.pending = terminal.pending:sub(4)
+        return ({
+            ['\27OA'] = 'up',
+            ['\27OB'] = 'down',
+            ['\27OH'] = 'home',
+            ['\27OF'] = 'end',
         })[escape_sequence]
     end
 

@@ -540,12 +540,16 @@ local function pump(state)
             if state.reply then
                 state.reply = false
                 state.inflight = nil
-                flush_commands(state)
+                if not flush_commands(state) then
+                    return
+                end
             end
         end
 
         if #state.buffer > 1048576 then
             state.errors = 'Collector response exceeds 1 MB line limit'
+            state.status = 'Collector error: response exceeds 1 MB line limit'
+            state.status_error = true
             state.connected = false
             state.child:close()
             state.child = nil
@@ -1081,7 +1085,8 @@ local function capture(args, timeout)
 end
 
 local function choose_host()
-    local output, err = capture({ 'luajit', directory .. '/fssh.lua', '--list' }, 10)
+    local lua_bin = (arg and arg[-1]) or 'luajit'
+    local output, err = capture({ lua_bin, directory .. '/fssh.lua', '--list' }, 10)
     if not output then
         return nil, 'Cannot load host picker: ' .. err
     end
@@ -1165,8 +1170,13 @@ local function choose_host()
             elseif key == 'down' then
                 cursor = math.min(#filtered, cursor + 1)
             elseif key == 'backspace' then
-                query = query:sub(1, -2)
-            elseif key and #key == 1 and key:byte() >= 32 then
+                -- Remove one UTF-8 codepoint rather than a single byte.
+                local pos = #query
+                while pos > 0 and query:byte(pos) >= 128 and query:byte(pos) < 192 do
+                    pos = pos - 1
+                end
+                query = query:sub(1, math.max(0, pos - 1))
+            elseif key and #key == 1 and key:byte() >= 32 and key:byte() < 127 then
                 query = query .. key
                 cursor = 1
             end
