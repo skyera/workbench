@@ -137,6 +137,22 @@ local function trim(s)
     return (s:gsub("^%s*(.-)%s*$", "%1"))
 end
 
+local function shell_quote(value)
+    local text = tostring(value)
+    if IS_WINDOWS then
+        return '"' .. text:gsub('"', '""') .. '"'
+    end
+    return "'" .. text:gsub("'", "'\\''") .. "'"
+end
+
+local function quote_command(parts)
+    local quoted = {}
+    for i, part in ipairs(parts) do
+        quoted[i] = shell_quote(part)
+    end
+    return table.concat(quoted, " ")
+end
+
 local function expand_glob(pattern)
     local results = {}
     if not pattern:find("[*?]") then
@@ -160,12 +176,30 @@ local function expand_glob(pattern)
             ffi.C.FindClose(hFind)
         end
     else
-        local pipe = io.popen(string.format("ls -1d %s 2>/dev/null", pattern))
+        -- Split into directory and filename pattern and filter in Lua so
+        -- hostile Include patterns cannot inject shell commands.
+        local dir = pattern:match("^(.*)/[^/]*$") or "."
+        local base_pat = pattern:match("([^/]*)$") or pattern
+        local lua_pat = "^"
+            .. base_pat:gsub("([%.%+%-%^%$%(%)%%])", "%%%1")
+                :gsub("%*", ".*")
+                :gsub("%?", ".")
+            .. "$"
+        local list_cmd = string.format(
+            "ls -1A -- %s 2>/dev/null",
+            shell_quote(dir)
+        )
+        local pipe = io.popen(list_cmd, "r")
         if pipe then
-            for f in pipe:lines() do
-                local fname = trim(f)
-                if fname ~= "" and file_exists(fname) then
-                    table.insert(results, fname)
+            for entry in pipe:lines() do
+                local name = trim(entry)
+                if name ~= "" and name:match(lua_pat) then
+                    local full = (dir == "/")
+                        and ("/" .. name)
+                        or (dir == "." and name or (dir .. "/" .. name))
+                    if file_exists(full) then
+                        table.insert(results, full)
+                    end
                 end
             end
             pipe:close()
@@ -293,8 +327,10 @@ local function parse_ssh_config(filepath, visited)
                         current_params.port = val
                     elseif key == "identityfile" or key == "identity_file" then
                         current_params.key = val
-                    elseif key == "proxyjump" or key == "proxycommand" then
+                    elseif key == "proxyjump" then
                         current_params.proxy = val
+                    elseif key == "proxycommand" then
+                        current_params.proxy_command = val
                     end
                 end
             end
@@ -475,7 +511,7 @@ local function parse_etc_hosts()
         local f = io.open(path, "r")
         if f then
             for line in f:lines() do
-                local line_str = trim(line):gsub("^\239\187\191", "")
+                local line_str = trim(line:gsub("#.*$", "")):gsub("^\239\187\191", "")
                 if line_str ~= "" and not line_str:match("^#") then
                     local parts = {}
                     for token in line_str:gmatch("%S+") do
@@ -574,6 +610,7 @@ local function format_preview(h)
     local port = h.port or "22"
     local key = h.key or ""
     local proxy = h.proxy or ""
+    local proxy_command = h.proxy_command or ""
     local source = h.source or ""
     local source_file = h.source_file or ""
 
@@ -588,6 +625,9 @@ local function format_preview(h)
     end
     if proxy ~= "" then
         table.insert(cmd_parts, "-J " .. proxy)
+    end
+    if proxy_command ~= "" then
+        table.insert(cmd_parts, "-o ProxyCommand=" .. proxy_command)
     end
     if name ~= hostname then
         table.insert(cmd_parts, name)
@@ -612,6 +652,9 @@ local function format_preview(h)
     if proxy ~= "" then
         table.insert(lines, string.format("  ProxyJump:       %s", proxy))
     end
+    if proxy_command ~= "" then
+        table.insert(lines, string.format("  ProxyCommand:    %s", proxy_command))
+    end
     table.insert(lines, string.format("  Source:          [%s] %s", source, source_file))
     table.insert(lines, "--------------------------------------------------")
     table.insert(lines, string.format("  Connect Command: %s", ssh_cmd))
@@ -633,18 +676,37 @@ end
 local function run_fzf_interactive(hosts)
     local script_path = debug.getinfo(1, "S").source:sub(2)
     if not script_path:match("^/") and not script_path:match("^%a:[/\\]") then
-        local pwd = io.popen(IS_WINDOWS and "cd" or "pwd 2>/dev/null || pwd"):read("*line") or "."
+        local pwd_pipe = io.popen(
+            IS_WINDOWS and "cd" or "pwd 2>/dev/null || pwd",
+            "r"
+        )
+        local pwd = "."
+        if pwd_pipe then
+            pwd = pwd_pipe:read("*line") or "."
+            pwd_pipe:close()
+        end
         script_path = pwd .. "/" .. script_path
     end
 
-    local list_cmd    = string.format("luajit %q -l", script_path)
-    local preview_cmd = string.format("luajit %q -p {1}", script_path)
+    local lua_bin = (arg and arg[-1]) or "luajit"
+    local list_cmd = string.format(
+        "%s %s -l",
+        shell_quote(lua_bin),
+        shell_quote(script_path)
+    )
+    local preview_cmd = string.format(
+        "%s %s -p {1}",
+        shell_quote(lua_bin),
+        shell_quote(script_path)
+    )
 
     local fzf_cmd = string.format(
-        '%s | fzf --prompt="[LuaJIT] SSH Host > " --delimiter="\t" --with-nth=1,2,3,4 ' ..
-        '--layout=reverse --height=50%% --border --preview=%q --preview-window=right:55%%:wrap ' ..
-        '--header="LuaJIT FFI | ENTER: Connect | ESC: Cancel"',
-        list_cmd, preview_cmd
+        "%s | fzf --prompt=\"[LuaJIT] SSH Host > \" --delimiter=\"\\t\" "
+        .. "--with-nth=1,2,3,4 --layout=reverse --height=50%% --border "
+        .. "--preview=%s --preview-window=right:55%%:wrap "
+        .. "--header=\"LuaJIT FFI | ENTER: Connect | ESC: Cancel\"",
+        list_cmd,
+        shell_quote(preview_cmd)
     )
 
     local pipe = io.popen(fzf_cmd, "r")
@@ -751,7 +813,15 @@ local function connect(selected_host, override_user, extra_args, dry_run, use_pu
 
     if is_putty then
         print(string.format("[fssh] Launching PuTTY session: %s...", name))
-        os.execute(table.concat(cmd, " "))
+        local ok, reason, code = os.execute(quote_command(cmd))
+        if ok ~= true and ok ~= 0 then
+            io.stderr:write(string.format(
+                "Error: PuTTY exited with status %s (%s).\n",
+                tostring(code or ok),
+                tostring(reason or "failure")
+            ))
+            os.exit(type(code) == "number" and code or 1)
+        end
         return
     end
 
@@ -764,8 +834,26 @@ local function connect(selected_host, override_user, extra_args, dry_run, use_pu
         end
         c_args[#cmd] = nil
         ffi.C.execvp(cmd[1], ffi.cast("char* const*", c_args))
+        local errno = ffi.errno()
+        io.stderr:write(string.format(
+            "Error: failed to execute '%s' (errno %d). "
+            .. "Ensure %s is installed and in PATH.\n",
+            cmd[1],
+            errno,
+            cmd[1]
+        ))
+        os.exit(errno == 2 and 127 or 126)
     else
-        os.execute(table.concat(cmd, " "))
+        local ok, reason, code = os.execute(quote_command(cmd))
+        if ok ~= true and ok ~= 0 then
+            io.stderr:write(string.format(
+                "Error: '%s' exited with status %s (%s).\n",
+                cmd[1],
+                tostring(code or ok),
+                tostring(reason or "failure")
+            ))
+            os.exit(type(code) == "number" and code or 1)
+        end
     end
 end
 
@@ -847,7 +935,11 @@ local function main(args)
     local all_hosts = collect_all_hosts()
 
     -- 1. Preview Only mode (used by fzf live preview)
-    if #args >= 2 and (args[1] == "-p" or args[1] == "--preview-only") then
+    if #args >= 1 and (args[1] == "-p" or args[1] == "--preview-only") then
+        if #args < 2 or args[2] == "" then
+            io.stderr:write("Error: " .. args[1] .. " requires a host argument.\n")
+            os.exit(1)
+        end
         local target = args[2]:lower():gsub('^["\']', ''):gsub('["\']$', '')
         for _, h in ipairs(all_hosts) do
             if h.name:lower() == target or h.hostname:lower() == target then
@@ -903,7 +995,11 @@ Options:
             dry_run = true
         elseif a == "--putty" then
             use_putty = true
-        elseif (a == "-u" or a == "--user") and i + 1 <= #args then
+        elseif a == "-u" or a == "--user" then
+            if i + 1 > #args then
+                io.stderr:write("Error: " .. a .. " requires a username argument.\n")
+                os.exit(1)
+            end
             i = i + 1
             override_user = args[i]
         elseif a == "--" then
