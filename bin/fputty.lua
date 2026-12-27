@@ -62,11 +62,19 @@ if IS_WINDOWS then
         local bit = require("bit")
         ffi.C.SetConsoleOutputCP(65001)
         ffi.C.SetConsoleCP(65001)
+        local invalid_handle = ffi.cast("HANDLE", -1)
         local hOut = ffi.C.GetStdHandle(ffi.cast("DWORD", -11))
-        if hOut ~= nil and hOut ~= ffi.cast("HANDLE", -1) then
+        if hOut ~= nil and hOut ~= invalid_handle then
             local mode = ffi.new("DWORD[1]")
             if ffi.C.GetConsoleMode(hOut, mode) ~= 0 then
                 ffi.C.SetConsoleMode(hOut, bit.bor(mode[0], 0x0004))
+            end
+        end
+        local hErr = ffi.C.GetStdHandle(ffi.cast("DWORD", -12))
+        if hErr ~= nil and hErr ~= invalid_handle then
+            local mode = ffi.new("DWORD[1]")
+            if ffi.C.GetConsoleMode(hErr, mode) ~= 0 then
+                ffi.C.SetConsoleMode(hErr, bit.bor(mode[0], 0x0004))
             end
         end
     end)
@@ -93,7 +101,7 @@ local function encode_session_name(name)
         local character = name:sub(index, index)
         local byte = name:byte(index)
         local must_escape = byte < 32 or byte > 126
-            or character == " " or character == "\\"
+            or character == " " or character == "\\" or character == "/"
             or character == "*" or character == "?"
             or character == "%" or character == "~"
             or (index == 1 and character == ".")
@@ -390,10 +398,13 @@ local function parse_reg_file(filepath)
         end
     end
     f:close()
-    if #colors >= 22 then
-        return colors
+    -- Check all 22 slots explicitly because #colors is unreliable on holes.
+    for idx = 1, 22 do
+        if type(colors[idx]) ~= "string" then
+            return nil
+        end
     end
-    return nil
+    return colors
 end
 
 local function get_repo_dir()
@@ -432,9 +443,15 @@ local function load_all_themes()
         if cdir and dir_exists(cdir) then
             local cmd
             if IS_WINDOWS then
-                cmd = string.format('dir /s /b /a-d "%s\\*.reg" 2>nul', cdir:gsub("/", "\\"))
+                cmd = string.format(
+                    'dir /s /b /a-d %s 2>nul',
+                    shell_quote(cdir:gsub("/", "\\") .. "\\*.reg")
+                )
             else
-                cmd = string.format('find %q -type f -name "*.reg" 2>/dev/null', cdir)
+                cmd = string.format(
+                    'find %s -type f -name "*.reg" 2>/dev/null',
+                    shell_quote(cdir)
+                )
             end
             local pipe = io.popen(cmd)
             if pipe then
@@ -576,7 +593,7 @@ local function fetch_all_sessions()
             return nil, "HOME is not set. Set HOME to your PuTTY configuration's parent directory."
         end
         local pdir = home .. "/.putty/sessions"
-        local pipe = io.popen(string.format("ls -1 %q 2>/dev/null", pdir))
+        local pipe = io.popen(string.format("ls -1 -- %s 2>/dev/null", shell_quote(pdir)))
         if pipe then
             for item in pipe:lines() do
                 local sessionName = url_decode(item)
@@ -1088,18 +1105,39 @@ local function cmd_colors(args)
     end
     local script_path = debug.getinfo(1, "S").source:sub(2)
     if not script_path:match("^/") and not script_path:match("^%a:[/\\]") then
-        local pwd = io.popen(IS_WINDOWS and "cd" or "pwd 2>/dev/null || pwd"):read("*line") or "."
+        local pwd_pipe = io.popen(
+            IS_WINDOWS and "cd" or "pwd 2>/dev/null || pwd",
+            "r"
+        )
+        local pwd = "."
+        if pwd_pipe then
+            pwd = pwd_pipe:read("*line") or "."
+            pwd_pipe:close()
+        end
         script_path = pwd .. "/" .. script_path
     end
 
-    local preview_cmd = string.format("luajit %q colors preview {1} --raw", script_path)
-    local list_cmd    = string.format("luajit %q colors list", script_path)
+    local lua_bin = (arg and arg[-1]) or "luajit"
+    local preview_cmd = string.format(
+        "%s %s colors preview {1} --raw",
+        shell_quote(lua_bin),
+        shell_quote(script_path)
+    )
+    local list_cmd = string.format(
+        "%s %s colors list",
+        shell_quote(lua_bin),
+        shell_quote(script_path)
+    )
 
     local fzf_cmd = string.format(
-        '%s | fzf --expect=ctrl-a --header-lines=2 --prompt="[LuaJIT] PuTTY Theme > " ' ..
-        '--layout=reverse --height=65%% --border --preview=%q --preview-window=right:55%%:wrap ' ..
-        '--header="ENTER: Apply to Default Settings | CTRL-A: Apply to ALL Sessions | ESC / Ctrl-C: Cancel"',
-        list_cmd, preview_cmd
+        "%s | fzf --expect=ctrl-a --header-lines=2 "
+        .. "--prompt=\"[LuaJIT] PuTTY Theme > \" "
+        .. "--layout=reverse --height=65%% --border "
+        .. "--preview=%s --preview-window=right:55%%:wrap "
+        .. "--header=\"ENTER: Apply to Default Settings | "
+        .. "CTRL-A: Apply to ALL Sessions | ESC / Ctrl-C: Cancel\"",
+        list_cmd,
+        shell_quote(preview_cmd)
     )
 
     local pipe = io.popen(fzf_cmd, "r")
