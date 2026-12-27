@@ -1665,15 +1665,25 @@ function ImageRenderer.render_half_blocks(image_path_or_bytes, w, h)
         end
     end
 
+    -- glibc popen() rejects "rb" on POSIX, while Windows needs "rb" for raw RGB.
+    local popen_rb = IS_WINDOWS and "rb" or "r"
+
     -- 2. Try ImageMagick (if pref is "auto" or "magick")
     local raw_rgb = nil
     local engine_used = nil
     if pref == "auto" or pref == "magick" then
         local magick_cmd = IS_WINDOWS and "magick.exe" or "magick"
-        local resize_arg = IS_WINDOWS and string.format("-resize %dx%d!", w, h * 2) or string.format("-resize %dx%d\\!", w, h * 2)
-        local conv_cmd = string.format("%s %s %s -depth 8 rgb:- %s",
-            magick_cmd, shell_escape(src_file), resize_arg, null_dev)
-        local pipe = io.popen(conv_cmd, "r")
+        local resize_arg = IS_WINDOWS
+            and string.format("-resize %dx%d!", w, h * 2)
+            or string.format("-resize %dx%d\\!", w, h * 2)
+        local conv_cmd = string.format(
+            "%s %s %s -depth 8 rgb:- %s",
+            magick_cmd,
+            shell_escape(src_file),
+            resize_arg,
+            null_dev
+        )
+        local pipe = io.popen(conv_cmd, popen_rb)
         if pipe then
             raw_rgb = pipe:read("*a")
             pipe:close()
@@ -1684,9 +1694,13 @@ function ImageRenderer.render_half_blocks(image_path_or_bytes, w, h)
 
         -- If on Unix and magick failed, try convert
         if (not raw_rgb or #raw_rgb == 0) and not IS_WINDOWS then
-            conv_cmd = string.format("convert %s -resize %dx%d\\! -depth 8 rgb:- 2>/dev/null",
-                shell_escape(src_file), w, h * 2)
-            pipe = io.popen(conv_cmd, "r")
+            conv_cmd = string.format(
+                "convert %s -resize %dx%d\\! -depth 8 rgb:- 2>/dev/null",
+                shell_escape(src_file),
+                w,
+                h * 2
+            )
+            pipe = io.popen(conv_cmd, popen_rb)
             if pipe then
                 raw_rgb = pipe:read("*a")
                 pipe:close()
@@ -1697,20 +1711,42 @@ function ImageRenderer.render_half_blocks(image_path_or_bytes, w, h)
         end
 
         if pref == "magick" and (not raw_rgb or #raw_rgb == 0) then
-            if tmp_file then os.remove(tmp_file) end
+            if tmp_file then
+                os.remove(tmp_file)
+            end
             ImageRenderer.last_engine = "None"
-            return { " [ImageMagick engine requested but failed or 'magick' not in PATH] " }, "None"
+            return {
+                " [ImageMagick engine requested but failed or 'magick' not in PATH] ",
+            }, "None"
         end
     end
 
     -- 3. Try Python Pillow (if pref is "auto" or "python")
-    if (not raw_rgb or #raw_rgb == 0) and (pref == "auto" or pref == "python") then
-        local py_script = string.format(
-            "import sys; from PIL import Image; img=Image.open(r'%s').convert('RGB').resize((%d,%d)); sys.stdout.buffer.write(img.tobytes())",
-            src_file:gsub("'", "\\'"), w, h * 2
+    if (not raw_rgb or #raw_rgb == 0)
+        and (pref == "auto" or pref == "python")
+    then
+        -- Pass src_file and dimensions via argv so hostile paths cannot inject
+        -- Python or shell code.
+        local py_script = table.concat({
+            "import sys",
+            "from PIL import Image",
+            "img = Image.open(sys.argv[1]).convert('RGB')",
+            "img = img.resize((int(sys.argv[2]), int(sys.argv[3])))",
+            "sys.stdout.buffer.write(img.tobytes())",
+        }, "; ")
+        local py_args = string.format(
+            '%s %d %d',
+            shell_escape(src_file),
+            w,
+            h * 2
         )
-        local py_cmd = string.format('python -c "%s" %s', py_script, null_dev)
-        local pipe = io.popen(py_cmd, "rb")
+        local py_cmd = string.format(
+            'python -c "%s" %s %s',
+            py_script,
+            py_args,
+            null_dev
+        )
+        local pipe = io.popen(py_cmd, popen_rb)
         if pipe then
             raw_rgb = pipe:read("*a")
             pipe:close()
@@ -1719,8 +1755,13 @@ function ImageRenderer.render_half_blocks(image_path_or_bytes, w, h)
             end
         end
         if (not raw_rgb or #raw_rgb == 0) and not IS_WINDOWS then
-            py_cmd = string.format('python3 -c "%s" %s', py_script, null_dev)
-            pipe = io.popen(py_cmd, "rb")
+            py_cmd = string.format(
+                'python3 -c "%s" %s %s',
+                py_script,
+                py_args,
+                null_dev
+            )
+            pipe = io.popen(py_cmd, popen_rb)
             if pipe then
                 raw_rgb = pipe:read("*a")
                 pipe:close()
@@ -1731,9 +1772,13 @@ function ImageRenderer.render_half_blocks(image_path_or_bytes, w, h)
         end
 
         if pref == "python" and (not raw_rgb or #raw_rgb == 0) then
-            if tmp_file then os.remove(tmp_file) end
+            if tmp_file then
+                os.remove(tmp_file)
+            end
             ImageRenderer.last_engine = "None"
-            return { " [Python/Pillow engine requested but failed or PIL not installed] " }, "None"
+            return {
+                " [Python/Pillow engine requested but failed or PIL not installed] ",
+            }, "None"
         end
     end
 
