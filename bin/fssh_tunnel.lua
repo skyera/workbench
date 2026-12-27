@@ -61,7 +61,7 @@ if IS_WINDOWS then
         typedef long LONG;
         typedef unsigned char BYTE;
         typedef int BOOL;
-        typedef unsigned int UINT_PTR;
+        typedef uintptr_t UINT_PTR;
         typedef UINT_PTR SOCKET;
 
         LONG RegOpenKeyExA(HKEY hKey, const char* lpSubKey, DWORD ulOptions, DWORD samDesired, HKEY* phkResult);
@@ -243,7 +243,7 @@ local SOCK_STREAM = 1
 local SOL_SOCKET = IS_WINDOWS and 0xffff or 1
 local SO_REUSEADDR = 2 -- POSIX only; Windows must not use it, see probe_port_windows
 local WSAEADDRINUSE = 10048
-local EADDRINUSE = 98
+local EADDRINUSE = IS_OSX and 48 or 98
 
 local winsock_ready = false
 local function init_winsock()
@@ -956,10 +956,24 @@ local function utf8_encode(code_point)
             0x80 + code_point % 0x40)
     end
 
-    return string.char(
-        0xE0 + math.floor(code_point / 0x1000),
-        0x80 + math.floor(code_point / 0x40) % 0x40,
-        0x80 + code_point % 0x40)
+    if code_point < 0x10000 then
+        return string.char(
+            0xE0 + math.floor(code_point / 0x1000),
+            0x80 + math.floor(code_point / 0x40) % 0x40,
+            0x80 + code_point % 0x40
+        )
+    end
+
+    if code_point <= 0x10FFFF then
+        return string.char(
+            0xF0 + math.floor(code_point / 0x40000),
+            0x80 + math.floor(code_point / 0x1000) % 0x40,
+            0x80 + math.floor(code_point / 0x40) % 0x40,
+            0x80 + code_point % 0x40
+        )
+    end
+
+    return "?"
 end
 
 function json_reader:parse_string()
@@ -1203,10 +1217,18 @@ local function write_registry(list)
         return false, string.format("cannot write %s (%s)", temporary_path, tostring(write_error))
     end
 
-    os.remove(path) -- Windows will not rename onto an existing file
+    -- Windows cannot rename onto an existing file; POSIX rename() is atomic.
+    if IS_WINDOWS then
+        os.remove(path)
+    end
     local renamed, rename_error = os.rename(temporary_path, path)
     if not renamed then
-        return false, string.format("cannot replace %s (%s)", path, tostring(rename_error))
+        os.remove(temporary_path)
+        return false, string.format(
+            "cannot replace %s (%s)",
+            path,
+            tostring(rename_error)
+        )
     end
 
     return true
@@ -1621,7 +1643,8 @@ local function build_ssh_arguments(params)
     table.insert(arguments, "-o ServerAliveInterval=60")
     table.insert(arguments, "-o ServerAliveCountMax=3")
     table.insert(arguments, string.format("-%s %s", mode, spec))
-    table.insert(arguments, params.host)
+    table.insert(arguments, "--")
+    table.insert(arguments, shell_quote(params.host))
 
     return table.concat(arguments, " "), spec
 end
@@ -1704,9 +1727,11 @@ local function validate_forward_host(name)
         return false, "missing target host"
     end
 
-    if name:find("[%s\"'&|<>,;%%%$]") then
+    if name:find("[%s\"'&|<>,;%%%$`%(%)%^!%c]") then
         return false, string.format(
-            "target host '%s' contains characters that cannot be passed to ssh", name)
+            "target host '%s' contains characters that cannot be passed to ssh",
+            name
+        )
     end
 
     return true
@@ -2083,6 +2108,21 @@ local function apply_forward_argument(params, mode, raw_spec)
             tostring(raw_spec),
             mode == "R" and "<remote_port:target_host:local_port> or <remote_port:local_port>"
                 or "<local_port:remote_host:remote_port> or <local_port:remote_port>")
+    end
+
+    if first_port < 1 or first_port > 65535 then
+        return false, string.format(
+            "Invalid -%s port %d. Must be between 1 and 65535.",
+            mode,
+            first_port
+        )
+    end
+    if third_port < 1 or third_port > 65535 then
+        return false, string.format(
+            "Invalid -%s target port %d. Must be between 1 and 65535.",
+            mode,
+            third_port
+        )
     end
 
     local host_ok, host_error = validate_forward_host(host)
