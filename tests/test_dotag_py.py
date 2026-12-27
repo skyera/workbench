@@ -159,6 +159,7 @@ class DotagPy(unittest.TestCase):
                 self.assertIn("[ERROR] cannot write filenametags:", result.stderr)
                 self.assertIn("run dotag.py with -c", result.stderr)
 
+    @unittest.skipIf(os.name == "nt", "setpath.bat restores PATH on Windows")
     def test_missing_dependency_is_a_clear_error(self):
         self.write_source("a.c")
         empty_bin = self.tree / "empty-bin"
