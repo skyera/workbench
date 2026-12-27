@@ -1744,8 +1744,9 @@ local function cmd_preview(target)
         end
     end
     if #matches == 0 then
-        print("No active sockets matching: " .. tostring(target))
-        return
+        io.stderr:write("[ERROR] No active sockets matching: "
+            .. tostring(target) .. "\n")
+        os.exit(1)
     end
     local first = matches[1]
     local pinfo = Backend.get_process_details(first.pid, proc_map)
@@ -1980,6 +1981,13 @@ end
 --------------------------------------------------------------------------------
 -- Entrypoint
 --------------------------------------------------------------------------------
+-- Prints a command-line error and exits.
+local function exit_with_usage_error(message)
+    io.stderr:write("[ERROR] " .. message .. "\n")
+    io.stderr:write("Run 'fport --help' to see the available options.\n")
+    os.exit(1)
+end
+
 local args = { ... }
 local mode = "tui"
 local show_all = false
@@ -2013,13 +2021,23 @@ while i <= #args do
         table.insert(passthrough_args, a)
         i = i + 1
         target_arg = args[i]
+        if not target_arg or target_arg == "" then
+            exit_with_usage_error(
+                a .. " needs a port number, e.g. fport -k 8080")
+        end
         table.insert(passthrough_args, args[i])
     elseif a == "--preview" then
         mode = "preview"
         table.insert(passthrough_args, a)
         i = i + 1
         target_arg = args[i]
+        if not target_arg or target_arg == "" then
+            exit_with_usage_error(
+                a .. " needs a port or PID, e.g. fport --preview 8080")
+        end
         table.insert(passthrough_args, args[i])
+    elseif a:sub(1, 1) == "-" then
+        exit_with_usage_error("Unknown option: " .. a)
     else
         target_arg = a
         table.insert(passthrough_args, a)
@@ -2038,7 +2056,7 @@ end
 if mode == "list" then
     cmd_list(target_arg, show_all)
 elseif mode == "preview" then
-    cmd_preview(target_arg or "")
+    cmd_preview(target_arg)
 elseif mode == "kill" then
     cmd_kill_port(target_arg)
 else
