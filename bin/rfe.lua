@@ -1057,14 +1057,25 @@ function Term.init()
             ffi.C.SetConsoleOutputCP(65001)
             ffi.C.SetConsoleCP(65001)
         end)
+        local invalid_handle = ffi.cast("HANDLE", -1)
         Term.hIn = ffi.C.GetStdHandle(ffi.cast("DWORD", -10))
         Term.hOut = ffi.C.GetStdHandle(ffi.cast("DWORD", -11))
+        Term.hErr = ffi.C.GetStdHandle(ffi.cast("DWORD", -12))
 
-        if Term.hOut ~= nil and Term.hOut ~= ffi.cast("HANDLE", -1) then
+        if Term.hOut ~= nil and Term.hOut ~= invalid_handle then
             local mode = ffi.new("DWORD[1]")
             if ffi.C.GetConsoleMode(Term.hOut, mode) ~= 0 then
                 Term.orig_out_mode = mode[0]
-                ffi.C.SetConsoleMode(Term.hOut, bit.bor(mode[0], 0x0004)) -- ENABLE_VIRTUAL_TERMINAL_PROCESSING
+                -- ENABLE_VIRTUAL_TERMINAL_PROCESSING (0x0004)
+                ffi.C.SetConsoleMode(Term.hOut, bit.bor(mode[0], 0x0004))
+            end
+        end
+
+        if Term.hErr ~= nil and Term.hErr ~= invalid_handle then
+            local mode = ffi.new("DWORD[1]")
+            if ffi.C.GetConsoleMode(Term.hErr, mode) ~= 0 then
+                -- ENABLE_VIRTUAL_TERMINAL_PROCESSING (0x0004)
+                ffi.C.SetConsoleMode(Term.hErr, bit.bor(mode[0], 0x0004))
             end
         end
     end
@@ -1077,7 +1088,10 @@ function Term.enable_raw()
             local mode = ffi.new("DWORD[1]")
             if ffi.C.GetConsoleMode(Term.hIn, mode) ~= 0 then
                 Term.orig_in_mode = mode[0]
-                local raw_mode = bit.band(mode[0], bit.bnot(bit.bor(0x0002, 0x0004))) -- DISABLE LINE_INPUT & ECHO
+                -- Disable LINE_INPUT (0x0002), ECHO (0x0004), and
+                -- WINDOW_INPUT (0x0008) so resize events do not corrupt _getch.
+                local disable_flags = bit.bor(0x0002, 0x0004, 0x0008)
+                local raw_mode = bit.band(mode[0], bit.bnot(disable_flags))
                 ffi.C.SetConsoleMode(Term.hIn, raw_mode)
             end
         end
@@ -2298,24 +2312,27 @@ function Crawler.get_ssh_cmd(host_cfg)
         local socket_dir = get_home_dir() .. "/.ssh"
         parts[#parts+1] = "-o"
         parts[#parts+1] = "ControlMaster=auto"
-        parts[#parts+1] = "-o"
-        parts[#parts+1] = "ControlPath=" .. socket_dir .. "/rfe-%r@%h:%p"
-        parts[#parts+1] = "-o"
-        parts[#parts+1] = "ControlPersist=60s"
+        parts[#parts + 1] = "-o"
+        parts[#parts + 1] = shell_escape(
+            "ControlPath=" .. socket_dir .. "/rfe-%r@%h:%p"
+        )
+        parts[#parts + 1] = "-o"
+        parts[#parts + 1] = "ControlPersist=60s"
     end
     if host_cfg.port and host_cfg.port ~= "22" and host_cfg.port ~= "" then
-        parts[#parts+1] = "-p"
-        parts[#parts+1] = tostring(host_cfg.port)
+        parts[#parts + 1] = "-p"
+        parts[#parts + 1] = shell_escape(tostring(host_cfg.port))
     end
     if host_cfg.key and host_cfg.key ~= "" then
-        parts[#parts+1] = "-i"
-        parts[#parts+1] = shell_escape(host_cfg.key)
+        parts[#parts + 1] = "-i"
+        parts[#parts + 1] = shell_escape(host_cfg.key)
     end
     local target = host_cfg.hostname or host_cfg.name
     if host_cfg.user and host_cfg.user ~= "" then
         target = host_cfg.user .. "@" .. target
     end
-    parts[#parts+1] = target
+    parts[#parts + 1] = "--"
+    parts[#parts + 1] = shell_escape(target)
     return table.concat(parts, " ")
 end
 
@@ -2515,7 +2532,8 @@ function Crawler.get_file_preview(host_cfg, remote_path, is_image)
     local remote_sh = table.concat({ path_assignment, expand_home, read_command }, "; ")
     local cmd = string.format("%s %s", ssh_base, shell_escape(remote_sh))
 
-    local pipe = io.popen(cmd, "r")
+    local popen_mode = (is_image and IS_WINDOWS) and "rb" or "r"
+    local pipe = io.popen(cmd, popen_mode)
     if not pipe then return "Failed to retrieve remote preview" end
     local content = pipe:read("*a")
     pipe:close()
