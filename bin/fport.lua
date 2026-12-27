@@ -1454,7 +1454,9 @@ local function run_tui(initial_query, start_all)
                     state.mode = "normal"
                     render()
                 elseif state.mode == "confirm_kill" then
-                    if key == "y" or key == "Y" or key == "enter" then
+                    -- Enter opens this prompt, so it must not confirm it too:
+                    -- a double press would kill the process.
+                    if key == "y" or key == "Y" then
                         local sel = state.filtered[state.cursor]
                         state.mode = "normal"
                         if sel then
