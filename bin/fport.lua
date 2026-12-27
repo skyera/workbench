@@ -308,6 +308,22 @@ local function format_ipv6(bytes16)
     return "[" .. table.concat(parts, ":") .. "]"
 end
 
+-- Converts an IPv6 address from /proc/net/{tcp6,udp6} to display form. The
+-- kernel prints it as four 32-bit words in host byte order, so storing the
+-- words natively puts the address bytes back in network order.
+local function parse_hex_ipv6(hex_ip)
+    if #hex_ip ~= 32 then
+        return "[invalid " .. hex_ip .. "]"
+    end
+
+    local words = ffi.new("uint32_t[4]")
+    for index = 0, 3 do
+        local first = index * 8 + 1
+        words[index] = tonumber(hex_ip:sub(first, first + 7), 16)
+    end
+    return format_ipv6(ffi.cast("const uint8_t *", words))
+end
+
 local function utf8_col_width(s)
     if not s then return 0 end
     local clean = s:gsub("\27%[[%?%d;]*[a-zA-Z]", "")
@@ -942,8 +958,9 @@ else
                 if l_hex and l_port_hex then
                     local lport = tonumber(l_port_hex, 16) or 0
                     local rport = tonumber(r_port_hex, 16) or 0
-                    local lip = is_v6 and "[::]" or parse_hex_ipv4(l_hex)
-                    local rip = is_v6 and "[::]" or parse_hex_ipv4(r_hex)
+                    local parse_ip = is_v6 and parse_hex_ipv6 or parse_hex_ipv4
+                    local lip = parse_ip(l_hex)
+                    local rip = parse_ip(r_hex)
                     local state = proto:find("^UDP") and "BOUND" or (TCP_STATES_LINUX[st_hex:upper()] or "UNKNOWN")
                     local pid = inode_map[ino] or 0
                     local pname = (proc_map[pid] and proc_map[pid].name) or (pid > 0 and tostring(pid) or "-")
@@ -1956,6 +1973,19 @@ local function run_tests()
     assert_eq("critical process is refused in any letter case",
         find_kill_blocker(844, "LSASS.exe", "LSASS.exe"),
         "Refusing to kill LSASS.exe (PID 844): Windows needs it to run")
+
+    assert_eq("parse_hex_ipv6 loopback",
+        parse_hex_ipv6("00000000000000000000000001000000"), "[::1]")
+    assert_eq("parse_hex_ipv6 any address",
+        parse_hex_ipv6(string.rep("0", 32)), "[::]")
+    assert_eq("parse_hex_ipv6 IPv4-mapped",
+        parse_hex_ipv6("0000000000000000FFFF00000100007F"),
+        "[::ffff:127.0.0.1]")
+    assert_eq("parse_hex_ipv6 link-local",
+        parse_hex_ipv6("000080FE00000000FF005450C2A0B4FE"),
+        "[fe80:0:0:0:5054:ff:feb4:a0c2]")
+    assert_eq("parse_hex_ipv6 rejects a short value",
+        parse_hex_ipv6("0100007F"), "[invalid 0100007F]")
 
     assert_eq("scroll shows all rows after the list shrinks",
         clamp_scroll(42, 10, 10, 19), 1)
