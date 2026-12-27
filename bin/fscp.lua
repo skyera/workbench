@@ -3974,9 +3974,10 @@ local function main(...)
             print("  [PASS] Hybrid new connection form state with SSH key tests")
 
             -- 14. Test SSH config create, in-place update, and delete
-            local tmp_cfg = "/tmp/test_ssh_config_" .. tostring(os.time())
+            local cfg_dir = os.getenv("TEMP") or os.getenv("TMPDIR") or "/tmp"
+            local tmp_cfg = cfg_dir .. "/test_ssh_config_" .. os.time()
             local init_content = "# Base SSH Config\nInclude ~/.ssh/config.base\n\nHost existing-node\n    HostName 10.0.0.1\n    User admin\n"
-            local cf = io.open(tmp_cfg, "w")
+            local cf = assert(io.open(tmp_cfg, "w"))
             cf:write(init_content)
             cf:close()
 
