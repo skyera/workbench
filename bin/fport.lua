@@ -1230,6 +1230,19 @@ local function filter_and_sort(sockets, tab_id, query, sort_mode)
     return out
 end
 
+-- Returns the first list row to show so the cursor stays visible and no rows
+-- are left blank while earlier entries are hidden (e.g. after filtering).
+local function clamp_scroll(scroll, cursor, item_count, visible_rows)
+    if cursor < scroll then
+        scroll = cursor
+    elseif cursor >= scroll + visible_rows then
+        scroll = cursor - visible_rows + 1
+    end
+
+    local last_full_page = math.max(1, item_count - visible_rows + 1)
+    return math.max(1, math.min(scroll, last_full_page))
+end
+
 local function count_by_tab(sockets)
     local counts = { listen = 0, all = #sockets, estab = 0, udp = 0 }
     for _, s in ipairs(sockets) do
@@ -1314,12 +1327,9 @@ local function run_tui(initial_query, start_all)
         local body_h = rows - 6
         if body_h < 6 then body_h = 6 end
 
-        if state.cursor < state.scroll then
-            state.scroll = state.cursor
-        elseif state.cursor >= state.scroll + body_h - 1 then
-            state.scroll = state.cursor - body_h + 2
-        end
-        if state.scroll < 1 then state.scroll = 1 end
+        -- The column header takes one body row.
+        state.scroll = clamp_scroll(
+            state.scroll, state.cursor, #state.filtered, body_h - 1)
 
         local frame_lines = {}
 
@@ -1938,6 +1948,14 @@ local function run_tests()
     assert_eq("critical process is refused in any letter case",
         find_kill_blocker(844, "LSASS.exe", "LSASS.exe"),
         "Refusing to kill LSASS.exe (PID 844): Windows needs it to run")
+
+    assert_eq("scroll shows all rows after the list shrinks",
+        clamp_scroll(42, 10, 10, 19), 1)
+    assert_eq("scroll fills the page near the end",
+        clamp_scroll(42, 30, 30, 19), 12)
+    assert_eq("scroll follows the cursor down", clamp_scroll(1, 20, 60, 19), 2)
+    assert_eq("scroll follows the cursor up", clamp_scroll(30, 5, 60, 19), 5)
+    assert_eq("scroll handles an empty list", clamp_scroll(5, 1, 0, 19), 1)
 
     print(string.format("\nSelf-test summary: %d passed, %d failed.", passed, failed))
     if failed > 0 then os.exit(1) end
