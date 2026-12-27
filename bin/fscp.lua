@@ -1214,14 +1214,88 @@ local function parse_host_string(str)
     }
 end
 
+local function validate_ssh_config_fields(alias, hostname, user, port, key)
+    local fields = {
+        { "alias", alias },
+        { "hostname", hostname },
+        { "user", user },
+        { "port", port },
+        { "key", key },
+    }
+    for _, pair in ipairs(fields) do
+        local label = pair[1]
+        local value = pair[2]
+        if value and tostring(value):find("[\r\n]") then
+            return false, "Invalid newline character in SSH config " .. label
+        end
+    end
+    return true
+end
+
+local function write_lines_atomic(filepath, lines)
+    local tmp_path = filepath .. ".fscp_tmp." .. tostring(os.time())
+    local out, werr = io.open(tmp_path, "w")
+    if not out then
+        return false, werr
+    end
+
+    for _, line in ipairs(lines) do
+        out:write(line .. "\n")
+    end
+    out:close()
+
+    local ren_ok, ren_err = os.rename(tmp_path, filepath)
+    if ren_ok then
+        return true
+    end
+
+    local rf = io.open(tmp_path, "r")
+    local wf = io.open(filepath, "w")
+    if rf and wf then
+        wf:write(rf:read("*a"))
+        rf:close()
+        wf:close()
+        os.remove(tmp_path)
+        return true
+    end
+
+    if rf then
+        rf:close()
+    end
+    if wf then
+        wf:close()
+    end
+    os.remove(tmp_path)
+    return false, ren_err
+end
+
 local function save_host_to_ssh_config(alias, hostname, user, port, key, filepath)
+    local valid, verr = validate_ssh_config_fields(
+        alias,
+        hostname,
+        user,
+        port,
+        key
+    )
+    if not valid then
+        return false, verr
+    end
+
     filepath = filepath or (get_home_dir() .. "/.ssh/config")
     local f, err = io.open(filepath, "a")
-    if not f then return false, err end
+    if not f then
+        return false, err
+    end
     f:write(string.format("\nHost %s\n    HostName %s\n", alias, hostname))
-    if user and user ~= "" then f:write(string.format("    User %s\n", user)) end
-    if port and port ~= "" and port ~= "22" then f:write(string.format("    Port %s\n", port)) end
-    if key and key ~= "" then f:write(string.format("    IdentityFile %s\n", key)) end
+    if user and user ~= "" then
+        f:write(string.format("    User %s\n", user))
+    end
+    if port and port ~= "" and port ~= "22" then
+        f:write(string.format("    Port %s\n", port))
+    end
+    if key and key ~= "" then
+        f:write(string.format("    IdentityFile %s\n", key))
+    end
     f:close()
     return true
 end
@@ -1304,38 +1378,30 @@ local function delete_host_from_ssh_config(target_alias, filepath)
         prev_blank = is_blank
     end
 
-    local tmp_path = filepath .. ".fscp_tmp." .. tostring(os.time())
-    local out, werr = io.open(tmp_path, "w")
-    if not out then return false, werr end
-    for _, l in ipairs(cleaned) do
-        out:write(l .. "\n")
-    end
-    out:close()
-
-    local ren_ok, ren_err = os.rename(tmp_path, filepath)
-    if not ren_ok then
-        local rf = io.open(tmp_path, "r")
-        local wf = io.open(filepath, "w")
-        if rf and wf then
-            wf:write(rf:read("*a"))
-            rf:close()
-            wf:close()
-            os.remove(tmp_path)
-            return true
-        end
-        return false, ren_err
-    end
-    return true
+    return write_lines_atomic(filepath, cleaned)
 end
 
 local function update_host_in_ssh_config(old_alias, new_alias, hostname, user, port, key, filepath)
+    local valid, verr = validate_ssh_config_fields(
+        new_alias,
+        hostname,
+        user,
+        port,
+        key
+    )
+    if not valid then
+        return false, verr
+    end
+
     filepath = filepath or (get_home_dir() .. "/.ssh/config")
     if not file_exists(filepath) then
         return save_host_to_ssh_config(new_alias, hostname, user, port, key, filepath)
     end
 
     local f, err = io.open(filepath, "r")
-    if not f then return false, err end
+    if not f then
+        return false, err
+    end
 
     local lines = {}
     for line in f:lines() do
@@ -1344,23 +1410,30 @@ local function update_host_in_ssh_config(old_alias, new_alias, hostname, user, p
     f:close()
 
     local new_lines = {}
-    local in_target_block = false
+    local in_single_block = false
     local found = false
+    local split_from_multi = false
     local target_lower = old_alias:lower()
+    local seen = {}
 
-    local function emit_new_block()
-        table.insert(new_lines, string.format("Host %s", new_alias))
-        table.insert(new_lines, string.format("    HostName %s", hostname))
-        if user and user ~= "" then
+    local function flush_missing_fields()
+        if not in_single_block then
+            return
+        end
+        if not seen.hostname and hostname and hostname ~= "" then
+            table.insert(new_lines, string.format("    HostName %s", hostname))
+        end
+        if not seen.user and user and user ~= "" then
             table.insert(new_lines, string.format("    User %s", user))
         end
-        if port and port ~= "" and port ~= "22" then
+        if not seen.port and port and port ~= "" and port ~= "22" then
             table.insert(new_lines, string.format("    Port %s", port))
         end
-        if key and key ~= "" then
+        if not seen.identityfile and key and key ~= "" then
             table.insert(new_lines, string.format("    IdentityFile %s", key))
         end
-        table.insert(new_lines, "")
+        seen = {}
+        in_single_block = false
     end
 
     for i = 1, #lines do
@@ -1370,7 +1443,9 @@ local function update_host_in_ssh_config(old_alias, new_alias, hostname, user, p
 
         if not is_comment and trimmed ~= "" then
             local k, v = trimmed:match("^([%w_]+)%s*=?%s*(.*)$")
-            if k and k:lower() == "host" then
+            local kl = k and k:lower() or ""
+            if kl == "host" then
+                flush_missing_fields()
                 local aliases = {}
                 local has_target = false
                 for a in v:gmatch("%S+") do
@@ -1383,31 +1458,74 @@ local function update_host_in_ssh_config(old_alias, new_alias, hostname, user, p
 
                 if has_target then
                     found = true
+                    local indent = line:match("^(%s*)") or ""
                     if #aliases > 0 then
-                        local indent = line:match("^(%s*)") or ""
-                        table.insert(new_lines, indent .. "Host " .. table.concat(aliases, " "))
-                        emit_new_block()
-                        in_target_block = false
+                        -- Keep remaining aliases with their original options;
+                        -- emit the edited alias as its own block at the end.
+                        table.insert(
+                            new_lines,
+                            indent .. "Host " .. table.concat(aliases, " ")
+                        )
+                        split_from_multi = true
                     else
-                        emit_new_block()
-                        in_target_block = true
+                        table.insert(new_lines, indent .. "Host " .. new_alias)
+                        in_single_block = true
+                        seen = {}
                     end
                 else
-                    in_target_block = false
                     table.insert(new_lines, line)
                 end
-            elseif k and (k:lower() == "match" or k:lower() == "include") then
-                in_target_block = false
+            elseif kl == "match" or kl == "include" then
+                flush_missing_fields()
                 table.insert(new_lines, line)
-            else
-                if not in_target_block then
+            elseif in_single_block then
+                local indent = line:match("^(%s*)") or "    "
+                if kl == "hostname" then
+                    seen.hostname = true
+                    if hostname and hostname ~= "" then
+                        table.insert(new_lines, indent .. "HostName " .. hostname)
+                    end
+                elseif kl == "user" then
+                    seen.user = true
+                    if user and user ~= "" then
+                        table.insert(new_lines, indent .. "User " .. user)
+                    end
+                elseif kl == "port" then
+                    seen.port = true
+                    if port and port ~= "" and port ~= "22" then
+                        table.insert(new_lines, indent .. "Port " .. port)
+                    end
+                elseif kl == "identityfile" then
+                    seen.identityfile = true
+                    if key and key ~= "" then
+                        table.insert(new_lines, indent .. "IdentityFile " .. key)
+                    end
+                else
+                    -- Preserve ProxyJump, ProxyCommand, ForwardAgent, etc.
                     table.insert(new_lines, line)
                 end
+            else
+                table.insert(new_lines, line)
             end
         else
-            if not in_target_block then
-                table.insert(new_lines, line)
-            end
+            table.insert(new_lines, line)
+        end
+    end
+
+    flush_missing_fields()
+
+    if split_from_multi then
+        table.insert(new_lines, "")
+        table.insert(new_lines, string.format("Host %s", new_alias))
+        table.insert(new_lines, string.format("    HostName %s", hostname))
+        if user and user ~= "" then
+            table.insert(new_lines, string.format("    User %s", user))
+        end
+        if port and port ~= "" and port ~= "22" then
+            table.insert(new_lines, string.format("    Port %s", port))
+        end
+        if key and key ~= "" then
+            table.insert(new_lines, string.format("    IdentityFile %s", key))
         end
     end
 
@@ -1425,28 +1543,7 @@ local function update_host_in_ssh_config(old_alias, new_alias, hostname, user, p
         prev_blank = is_blank
     end
 
-    local tmp_path = filepath .. ".fscp_tmp." .. tostring(os.time())
-    local out, werr = io.open(tmp_path, "w")
-    if not out then return false, werr end
-    for _, l in ipairs(cleaned) do
-        out:write(l .. "\n")
-    end
-    out:close()
-
-    local ren_ok, ren_err = os.rename(tmp_path, filepath)
-    if not ren_ok then
-        local rf = io.open(tmp_path, "r")
-        local wf = io.open(filepath, "w")
-        if rf and wf then
-            wf:write(rf:read("*a"))
-            rf:close()
-            wf:close()
-            os.remove(tmp_path)
-            return true
-        end
-        return false, ren_err
-    end
-    return true
+    return write_lines_atomic(filepath, cleaned)
 end
 
 local function remove_from_known_hosts(hostname)
