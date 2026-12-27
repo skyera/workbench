@@ -578,8 +578,9 @@ function Term.enable_raw()
             local raw = ffi.new("struct termios")
             ffi.copy(raw, Term.orig_termios, ffi.sizeof("struct termios"))
             raw.c_lflag = bit.band(raw.c_lflag, bit.bnot(bit.bor(0x0002, 0x0008, 0x0001))) -- ICANON, ECHO, ISIG
-            raw.c_cc[5] = 0 -- VMIN
-            raw.c_cc[6] = 1 -- VTIME
+            -- On Linux, c_cc[5] is VTIME and c_cc[6] is VMIN.
+            raw.c_cc[5] = 1 -- VTIME (100ms timeout)
+            raw.c_cc[6] = 0 -- VMIN
             ffi.C.tcsetattr(0, 0, raw)
         end
     end
