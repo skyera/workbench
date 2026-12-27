@@ -1515,12 +1515,20 @@ local function run_tui(initial_query, start_all)
         end
     end
 
+    local function has_terminal_resized()
+        local cols, rows = Term.get_size()
+        return cols ~= prev_cols or rows ~= prev_rows
+    end
+
     Term.enable_raw()
     local ok, err = pcall(function()
         render()
         while true do
             local key = Term.read_key()
             if not key then
+                if has_terminal_resized() then
+                    render()
+                end
                 Term.sleep_ms(16)
             else
                 state.status_msg = ""
