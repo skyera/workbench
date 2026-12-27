@@ -1161,12 +1161,30 @@ local function expand_glob(pattern)
             ffi.C.FindClose(hFind)
         end
     else
-        local pipe = io.popen(string.format("ls -1d %s 2>/dev/null", pattern))
+        -- Split into directory and filename pattern and filter in Lua so
+        -- hostile Include patterns cannot inject shell commands.
+        local dir = pattern:match("^(.*)/[^/]*$") or "."
+        local base_pat = pattern:match("([^/]*)$") or pattern
+        local lua_pat = "^"
+            .. base_pat:gsub("([%.%+%-%^%$%(%)%%])", "%%%1")
+                :gsub("%*", ".*")
+                :gsub("%?", ".")
+            .. "$"
+        local list_cmd = string.format(
+            "ls -1A -- %s 2>/dev/null",
+            shell_escape(dir)
+        )
+        local pipe = io.popen(list_cmd, "r")
         if pipe then
-            for f in pipe:lines() do
-                local fname = trim(f)
-                if fname ~= "" and file_exists(fname) then
-                    table.insert(results, fname)
+            for entry in pipe:lines() do
+                local name = trim(entry)
+                if name ~= "" and name:match(lua_pat) then
+                    local full = (dir == "/")
+                        and ("/" .. name)
+                        or (dir == "." and name or (dir .. "/" .. name))
+                    if file_exists(full) then
+                        table.insert(results, full)
+                    end
                 end
             end
             pipe:close()
@@ -1437,8 +1455,13 @@ local function remove_from_known_hosts(hostname)
     local path = home .. "/.ssh/known_hosts"
     if not file_exists(path) then return false, "known_hosts file not found" end
 
+    local null_dev = IS_WINDOWS and "NUL" or "/dev/null"
     pcall(function()
-        os.execute(string.format("ssh-keygen -R %s >/dev/null 2>&1", shell_escape(hostname)))
+        os.execute(string.format(
+            "ssh-keygen -R %s >%s 2>&1",
+            shell_escape(hostname),
+            null_dev
+        ))
     end)
 
     local f = io.open(path, "r")
@@ -1863,36 +1886,48 @@ local function list_remote_directory(host_cfg, remote_dir)
     else
         -- Live SSH Remote Directory Listing
         local ssh_args = {}
-        if host_cfg.source ~= "ssh-config" and host_cfg.port and host_cfg.port ~= "22" and host_cfg.port ~= "" then
-            table.insert(ssh_args, "-p " .. host_cfg.port)
+        if host_cfg.source ~= "ssh-config"
+            and host_cfg.port
+            and host_cfg.port ~= "22"
+            and host_cfg.port ~= ""
+        then
+            table.insert(ssh_args, "-p " .. shell_escape(tostring(host_cfg.port)))
         end
         if host_cfg.key and host_cfg.key ~= "" then
             table.insert(ssh_args, "-i " .. shell_escape(host_cfg.key))
         end
         local target = get_ssh_target(host_cfg)
 
-        local remote_path_arg
-        if remote_dir == "~" or remote_dir == "" then
-            remote_path_arg = "~/"
-        elseif remote_dir:sub(1, 2) == "~/" then
-            local sub = remote_dir:sub(3):gsub("'", "'\\''")
-            if sub:sub(-1) ~= "/" then
-                sub = sub .. "/"
-            end
-            remote_path_arg = "~/'" .. sub .. "'"
-        else
-            local p = remote_dir:gsub("'", "'\\''")
-            if p:sub(-1) ~= "/" then
-                p = p .. "/"
-            end
-            remote_path_arg = "'" .. p .. "'"
-        end
-        local remote_sh = "(LC_ALL=C ls -la --time-style=+%Y-%m-%d\\ %H:%M:%S " .. remote_path_arg .. "); echo; echo __FSCP_EXIT__:$?"
-        local cmd = string.format("ssh -n -o ConnectTimeout=4 -o BatchMode=yes -o StrictHostKeyChecking=accept-new %s \"%s\" \"%s\" 2>&1",
-            table.concat(ssh_args, " "),
-            target,
-            remote_sh:gsub('"', '\\"')
+        local path_assign = posix_assign_literal("p", remote_dir)
+        local expand_home =
+            [=[if [ "$p" = "~" ] || [ -z "$p" ]; then p="$HOME/"; ]=]
+            .. [=[elif [ "${p#\~/}" != "$p" ]; then p="$HOME/${p#\~/}"; fi]=]
+        local ensure_slash = [=[case "$p" in */) ;; *) p="$p/";; esac]=]
+        local run_ls =
+            [=[(LC_ALL=C ls -la --time-style=+%Y-%m-%d\ %H:%M:%S -- "$p"); ]=]
+            .. [=[echo; echo __FSCP_EXIT__:$?]=]
+        local remote_sh = table.concat(
+            { path_assign, expand_home, ensure_slash, run_ls },
+            "; "
         )
+        local cmd
+        if IS_WINDOWS then
+            cmd = string.format(
+                "ssh -n -o ConnectTimeout=4 -o BatchMode=yes "
+                .. "-o StrictHostKeyChecking=accept-new %s -- %s \"%s\" 2>&1",
+                table.concat(ssh_args, " "),
+                shell_escape(target),
+                remote_sh:gsub('"', '\\"')
+            )
+        else
+            cmd = string.format(
+                "ssh -n -o ConnectTimeout=4 -o BatchMode=yes "
+                .. "-o StrictHostKeyChecking=accept-new %s -- %s %s 2>&1",
+                table.concat(ssh_args, " "),
+                shell_escape(target),
+                shell_escape(remote_sh)
+            )
+        end
 
         local pipe = io.popen(cmd, "r")
         if not pipe then
@@ -3016,6 +3051,15 @@ local function execute_headless_transfer(host, local_files, remote_path, pull_mo
         end
         c_args[#cmd] = nil
         ffi.C.execvp(cmd[1], ffi.cast("char* const*", c_args))
+        local errno = ffi.errno()
+        io.stderr:write(string.format(
+            "Error: failed to execute '%s' (errno %d). "
+            .. "Ensure %s is installed and in PATH.\n",
+            cmd[1],
+            errno,
+            cmd[1]
+        ))
+        os.exit(errno == 2 and 127 or 126)
     else
         local status, err = run_transfer(cmd)
         if err then io.stderr:write(err .. "\n") end
