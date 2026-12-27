@@ -594,6 +594,40 @@ local TCP_STATES_LINUX = {
     ["0B"] = "CLOSING",
 }
 
+-- Killing any of these crashes Windows or ends the session, even when an
+-- Administrator terminal would allow it.
+local CRITICAL_PROCESSES = {
+    ["csrss.exe"] = true,
+    ["lsass.exe"] = true,
+    ["services.exe"] = true,
+    ["smss.exe"] = true,
+    ["wininit.exe"] = true,
+    ["winlogon.exe"] = true,
+}
+
+-- Explains why `pid` must not be killed, or returns nil when it is safe.
+-- `expected_name` is the name shown to the user; `current_name` is the name
+-- the PID has now (nil once it exited). A mismatch means the PID was reused.
+local function find_kill_blocker(pid, expected_name, current_name)
+    if not current_name then
+        return string.format(
+            "PID %d has already exited; refresh the list (r)", pid)
+    end
+
+    if expected_name and expected_name ~= current_name then
+        return string.format(
+            "PID %d is now '%s', not '%s'; refresh the list (r)",
+            pid, current_name, expected_name)
+    end
+
+    if CRITICAL_PROCESSES[current_name:lower()] then
+        return string.format(
+            "Refusing to kill %s (PID %d): Windows needs it to run",
+            current_name, pid)
+    end
+    return nil
+end
+
 local Backend = {}
 
 if IS_WINDOWS then
@@ -816,10 +850,20 @@ if IS_WINDOWS then
         return false, "sudo mode is Linux-only; on Windows run this terminal as Administrator"
     end
 
-    function Backend.kill_process(pid)
+    -- Terminates `pid` if it is still `expected_name`; returns false, reason
+    -- otherwise. Windows has no signals, so the second argument is unused.
+    function Backend.kill_process(pid, _, expected_name)
         if not pid or pid <= 4 then
             return false, "Cannot terminate system process (PID " .. tostring(pid) .. ")"
         end
+
+        local current = Backend.get_process_map()[pid]
+        local blocker = find_kill_blocker(
+            pid, expected_name, current and current.name)
+        if blocker then
+            return false, blocker
+        end
+
         local hProc = ffi.C.OpenProcess(PROCESS_TERMINATE, 0, pid)
         if hProc == nil or hProc == ffi.cast("HANDLE", 0) then
             local err = ffi.C.GetLastError()
@@ -1048,7 +1092,21 @@ else
         }
     end
 
-    function Backend.kill_process(pid, sig)
+    -- Returns the current name of `pid`, or nil when it no longer exists.
+    local function read_process_name(pid)
+        local file = io.open(string.format("/proc/%d/comm", pid), "r")
+        if not file then
+            return nil
+        end
+
+        local name = file:read("*l")
+        file:close()
+        return name
+    end
+
+    -- Signals `pid` (SIGTERM by default) if it is still `expected_name`;
+    -- returns false, reason otherwise.
+    function Backend.kill_process(pid, sig, expected_name)
         if not pid or pid == 0 then
             return false, "Socket owner is not visible (it belongs to another user). "
                 .. "Restart with sudo: press S in the TUI or run 'fport --sudo'"
@@ -1058,6 +1116,12 @@ else
         end
         if pid == ffi.C.getpid() then
             return false, "Refusing to terminate fport itself (PID " .. pid .. ")"
+        end
+
+        local blocker = find_kill_blocker(
+            pid, expected_name, read_process_name(pid))
+        if blocker then
+            return false, blocker
         end
 
         -- Kernel threads have no executable; signalling them is pointless.
@@ -1460,7 +1524,8 @@ local function run_tui(initial_query, start_all)
                         local sel = state.filtered[state.cursor]
                         state.mode = "normal"
                         if sel then
-                            local killed, kerr = Backend.kill_process(sel.pid, state.kill_signal)
+                            local killed, kerr = Backend.kill_process(
+                                sel.pid, state.kill_signal, sel.process)
                             if killed then
                                 Term.sleep_ms(80)
                                 refresh_data(string.format("Terminated %s (PID %d)", sel.process, sel.pid), false)
@@ -1617,7 +1682,8 @@ local function run_tui(initial_query, start_all)
                             state.mode = "confirm_kill"
                             render()
                         elseif sel then
-                            local killed, kerr = Backend.kill_process(sel.pid, 9)
+                            local killed, kerr = Backend.kill_process(
+                                sel.pid, 9, sel.process)
                             if killed then
                                 Term.sleep_ms(80)
                                 refresh_data(string.format("Terminated %s (PID %d)", sel.process, sel.pid), false)
@@ -1761,7 +1827,7 @@ local function cmd_kill_port(target)
     local failure_count = 0
     for pid, pname in pairs(pids) do
         count = count + 1
-        local ok, err = Backend.kill_process(pid)
+        local ok, err = Backend.kill_process(pid, nil, pname)
         if ok then
             print(string.format("[OK] Terminated %s (PID %d) on port %d", pname, pid, port_num))
         else
@@ -1859,6 +1925,18 @@ local function run_tests()
     assert_eq("-k spares connected clients", targets[300], nil)
     assert_eq("-k spares other ports", targets[400], nil)
     assert_eq("-k reports the processes it spared", #bystanders, 2)
+
+    assert_eq("unchanged process may be killed",
+        find_kill_blocker(100, "server.exe", "server.exe"), nil)
+    assert_eq("exited PID is refused",
+        find_kill_blocker(100, "server.exe", nil),
+        "PID 100 has already exited; refresh the list (r)")
+    assert_eq("reused PID is refused",
+        find_kill_blocker(100, "server.exe", "word.exe"),
+        "PID 100 is now 'word.exe', not 'server.exe'; refresh the list (r)")
+    assert_eq("critical process is refused in any letter case",
+        find_kill_blocker(844, "LSASS.exe", "LSASS.exe"),
+        "Refusing to kill LSASS.exe (PID 844): Windows needs it to run")
 
     print(string.format("\nSelf-test summary: %d passed, %d failed.", passed, failed))
     if failed > 0 then os.exit(1) end
